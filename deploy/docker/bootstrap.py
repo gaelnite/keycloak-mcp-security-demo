@@ -32,16 +32,39 @@ SVID_TTL = 40
 # an auto-assigned internal application network, addressed by these Compose service
 # names (pinned together with compose.delegated.yaml by tests/test_admin_gateway.py;
 # no fixed subnet, so the topology cannot collide with a host's docker address pool).
-# Revision 2 of the derived edge configuration exposes the private Admin listener on
-# that network and adds the relay config; revision 1 is the pre-isolation layout.
+# Revision 2 of the derived edge configuration exposed the private Admin listener
+# on the application network and added the relay config; revision 1 is the
+# pre-isolation layout. Revision 3 restricts that listener to loopback plus the
+# edge's application alias and moves the relay reverse leg for installs whose
+# public demo port already occupies 8803.
 EDGE_SERVICE_NAME = "edge"
 RELAY_SERVICE_NAME = "mcp-relay"
+# Network-scoped Compose alias the edge gives its application interface. nginx
+# resolves it once at startup and fails to boot if it is missing, so the private
+# Admin listener can only ever bind the application network, never a wildcard that
+# would also reach the frontend or identity networks the edge belongs to.
+EDGE_ADMIN_ALIAS = "edge-admin"
 # The relay answers the edge's ingress on this port of the shared namespace; MCP's
 # own loopback listener stays on 8800, so neither bind can collide with the other.
 RELAY_REVERSE_PORT = 8803
-MCP_RELAY_BACKEND = f"{RELAY_SERVICE_NAME}:{RELAY_REVERSE_PORT}"
+# An install created before isolation may already publish the demo on 8803, which
+# the base accepted. Its upgrade keeps that public origin and moves the internal
+# relay reverse leg instead.
+RELAY_REVERSE_PORT_ALT = 8804
 MCP_LOOPBACK_BACKEND = "127.0.0.1:8800"
-EDGE_CONFIG_REVISION = 2
+EDGE_CONFIG_REVISION = 3
+
+
+def demo_port(base):
+    return base.rsplit(":", 1)[1]
+
+
+def relay_reverse_port(base):
+    return RELAY_REVERSE_PORT_ALT if demo_port(base) == str(RELAY_REVERSE_PORT) else RELAY_REVERSE_PORT
+
+
+def mcp_relay_backend(base):
+    return f"{RELAY_SERVICE_NAME}:{relay_reverse_port(base)}"
 
 # Each runtime receives only its own artifacts. Public trust files are separate.
 LAYOUT = {
@@ -67,7 +90,8 @@ def origin():
     port = os.environ.get("DEMO_PORT", "49443")
     if not port.isascii() or not port.isdecimal() or not 1024 <= int(port) <= 65535 or str(int(port)) != port:
         raise ValueError("KC_MCP_DEMO_PORT must be a port from 1024 to 65535 without leading zeros")
-    private = {"8801", str(ADMIN_CHECK_PORT), str(RELAY_REVERSE_PORT)} if os.environ.get("DEMO_PROFILE") == "delegated" else set()
+    reverse = str(RELAY_REVERSE_PORT_ALT if port == str(RELAY_REVERSE_PORT) else RELAY_REVERSE_PORT)
+    private = {"8801", str(ADMIN_CHECK_PORT), reverse} if os.environ.get("DEMO_PROFILE") == "delegated" else set()
     if port == "8800" or port in private:
         raise ValueError("The HTTPS port overlaps an internal listener")
     return f"https://localhost:{port}"
@@ -328,7 +352,9 @@ def admin_listener():
     template = (SOURCE / "private-admin.conf").read_text()
     if "@ADMIN_CHECK_PORT@" not in template:
         raise ValueError("private-admin.conf must inject the Admin request checker port")
-    return template.replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT))
+    if "@EDGE_ADMIN_ALIAS@" not in template:
+        raise ValueError("private-admin.conf must bind the Admin listener to the edge's application alias")
+    return template.replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT)).replace("@EDGE_ADMIN_ALIAS@", EDGE_ADMIN_ALIAS)
 
 
 def render_edge_config(base, *, backend, private_admin):
@@ -344,7 +370,7 @@ def render_edge_config(base, *, backend, private_admin):
         template
         .replace("@PRIVATE_ADMIN@", admin_listener() if private_admin else "")
         .replace("@MCP_BACKEND@", backend)
-        .replace("@PORT@", base.rsplit(":", 1)[1])
+        .replace("@PORT@", demo_port(base))
         .encode()
     )
 
@@ -358,8 +384,8 @@ def render_relay_config(base):
     return (
         template
         .replace("@EDGE_SERVICE_NAME@", EDGE_SERVICE_NAME)
-        .replace("@RELAY_REVERSE_PORT@", str(RELAY_REVERSE_PORT))
-        .replace("@PORT@", base.rsplit(":", 1)[1])
+        .replace("@RELAY_REVERSE_PORT@", str(relay_reverse_port(base)))
+        .replace("@PORT@", demo_port(base))
         .encode()
     )
 
@@ -378,7 +404,7 @@ def generated_files(base, *, interactive=False, delegated=False):
     desktop_passwords = None
     if interactive:
         desktop_passwords = {name: secrets.token_urlsafe(32) for name in ("demo-helpdesk", "demo-realm-admin")}
-    edge_config = render_edge_config(base, backend=MCP_RELAY_BACKEND if delegated else MCP_LOOPBACK_BACKEND, private_admin=delegated)
+    edge_config = render_edge_config(base, backend=mcp_relay_backend(base) if delegated else MCP_LOOPBACK_BACKEND, private_admin=delegated)
     files = {
         "edge": {
             "edge.crt": chain_pem(edge_cert),
@@ -440,7 +466,7 @@ def migrate_edge_config(base, state):
             "Use the image that created the installation or restore a consistent backup."
         )
     configs = {
-        "edge": render_edge_config(base, backend=MCP_RELAY_BACKEND, private_admin=True),
+        "edge": render_edge_config(base, backend=mcp_relay_backend(base), private_admin=True),
         "relay": render_relay_config(base),
     }
     layouts = {"edge": LAYOUT["edge"], "relay": RELAY_LAYOUT}
@@ -475,11 +501,26 @@ def install(base):
         # do not ship, so runtimes that initialize empty named volumes from the
         # container default (podman) would reset bootstrap's ownership on first
         # use. A seed file keeps the volume non-empty and the permissions intact.
+        # The approval volume is writable by the MCP user, so the marker is created
+        # exclusively and without following symlinks, relative to an opened
+        # directory handle: a planted link or entry is never opened for writing,
+        # and ownership and mode apply only to the descriptor just created.
         for directory in ("workload", *(("approval-state",) if delegated else ())):
             uid, gid, _, _ = layout[directory]
-            marker_file = ROOT / directory / ".initialized"
-            if not marker_file.exists():
-                write_file(marker_file, b"", 0o660, uid, gid)
+            handle = os.open(ROOT / directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                try:
+                    marker = os.open(".initialized", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660, dir_fd=handle)
+                except FileExistsError:
+                    continue
+                try:
+                    os.fchmod(marker, 0o660)
+                    os.fchown(marker, uid, gid)
+                    os.fsync(marker)
+                finally:
+                    os.close(marker)
+            finally:
+                os.close(handle)
 
     state = ROOT / "state"
     state.chmod(0o700)

@@ -65,7 +65,13 @@ services:
   # MCP relay shares the internal application network, so the private listener is
   # unreachable from the frontend, the host, or anything MCP can route to.
   edge:
-    networks: [frontend, identity, application]
+    networks:
+      frontend:
+      identity:
+      application:
+        # The private Admin listener binds exactly this network-scoped alias;
+        # bootstrap renders it and tests/test_admin_gateway.py pins both sides.
+        aliases: [edge-admin]
 
   # A fixed-target TCP relay in the MCP network namespace: it forwards only
   # 127.0.0.1:<demo-port> and 127.0.0.1:8801 to the edge's application address,
