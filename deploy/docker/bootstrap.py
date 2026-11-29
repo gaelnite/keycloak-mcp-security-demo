@@ -28,6 +28,15 @@ DELEGATE_UID = 10003
 OPERATOR_UID = 10004
 SVID_TTL = 40
 
+# Delegated isolation topology: the edge and the MCP relay are the only members of
+# the internal application network, at these fixed addresses (pinned together with
+# compose.delegated.yaml by tests/test_admin_gateway.py). Revision 2 of the derived
+# edge configuration moves the private Admin listener to the application face and
+# adds the relay config; revision 1 is the pre-isolation layout.
+EDGE_APPLICATION_ADDRESS = "172.30.30.2"
+MCP_RELAY_ADDRESS = "172.30.30.3"
+EDGE_CONFIG_REVISION = 2
+
 # Each runtime receives only its own artifacts. Public trust files are separate.
 LAYOUT = {
     "edge": (101, 101, 0o700, ("edge.crt", "edge.key", "nginx.conf")),
@@ -42,6 +51,10 @@ LAYOUT = {
     "agent-data": (0, 0, 0o700, ()),
     "workload": (0, WORKLOAD_UID, 0o750, ()),
 }
+
+# The relay's own config volume, delegated profile only: nginx reads nothing but
+# this rendered file, never the edge certificate or key.
+RELAY_LAYOUT = (101, 101, 0o700, ("nginx.conf",))
 
 
 def origin():
@@ -307,9 +320,44 @@ def write_file(path, body, mode, uid=0, gid=0):
 def admin_listener():
     """The private Admin listener, wired to the port the checker sidecar binds."""
     template = (SOURCE / "private-admin.conf").read_text()
-    if "@ADMIN_CHECK_PORT@" not in template:
-        raise ValueError("private-admin.conf must inject the Admin request checker port")
-    return template.replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT))
+    for token, value in (("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT)), ("@EDGE_APPLICATION_ADDRESS@", EDGE_APPLICATION_ADDRESS)):
+        if token not in template:
+            raise ValueError(f"private-admin.conf must inject {token}")
+        template = template.replace(token, value)
+    return template
+
+
+def render_edge_config(base, *, backend, private_admin):
+    """The derived edge nginx configuration for one install.
+
+    `backend` is where the public server reaches the MCP listener: loopback while
+    MCP shares the edge namespace, the relay's application address when it does not.
+    """
+    template = (SOURCE / "edge.conf").read_text()
+    if "@PRIVATE_ADMIN@" not in template or "@MCP_BACKEND@" not in template:
+        raise ValueError("edge.conf must inject the private Admin listener and the MCP backend")
+    return (
+        template
+        .replace("@PRIVATE_ADMIN@", admin_listener() if private_admin else "")
+        .replace("@MCP_BACKEND@", backend)
+        .replace("@PORT@", base.rsplit(":", 1)[1])
+        .encode()
+    )
+
+
+def render_relay_config(base):
+    """The fixed-target relay that gives the isolated MCP namespace the edge routes."""
+    template = (SOURCE / "admin-relay.conf").read_text()
+    for token in ("@PORT@", "@EDGE_APPLICATION_ADDRESS@", "@RELAY_ADDRESS@"):
+        if token not in template:
+            raise ValueError(f"admin-relay.conf must use {token}")
+    return (
+        template
+        .replace("@EDGE_APPLICATION_ADDRESS@", EDGE_APPLICATION_ADDRESS)
+        .replace("@RELAY_ADDRESS@", MCP_RELAY_ADDRESS)
+        .replace("@PORT@", base.rsplit(":", 1)[1])
+        .encode()
+    )
 
 
 def generated_files(base, *, interactive=False, delegated=False):
@@ -326,13 +374,12 @@ def generated_files(base, *, interactive=False, delegated=False):
     desktop_passwords = None
     if interactive:
         desktop_passwords = {name: secrets.token_urlsafe(32) for name in ("demo-helpdesk", "demo-realm-admin")}
-    private_listener = admin_listener() if delegated else ""
-    edge_config = (SOURCE / "edge.conf").read_text().replace("@PRIVATE_ADMIN@", private_listener)
+    edge_config = render_edge_config(base, backend=MCP_RELAY_ADDRESS if delegated else "127.0.0.1", private_admin=delegated)
     files = {
         "edge": {
             "edge.crt": chain_pem(edge_cert),
             "edge.key": key_pem(edge_key),
-            "nginx.conf": edge_config.replace("@PORT@", base.rsplit(":", 1)[1]).encode(),
+            "nginx.conf": edge_config,
         },
         "trust": {"edge-ca.pem": chain_pem(edge_ca[1]), "node-id": node_id.encode()},
         "db-secret": {"password": secrets.token_urlsafe(36).encode(), "application-password": db_password},
@@ -356,6 +403,7 @@ def generated_files(base, *, interactive=False, delegated=False):
     if desktop_passwords is not None:
         files["desktop-fixtures"] = {"passwords.json": json.dumps(desktop_passwords).encode()}
     if delegated:
+        files["relay"] = {"nginx.conf": render_relay_config(base)}
         approval = Ed25519PrivateKey.generate()
         files["approval-operator"] = {"signer.key": key_pem(approval)}
         files["delegate"] = {
@@ -365,6 +413,41 @@ def generated_files(base, *, interactive=False, delegated=False):
             "spire-agent": Path("/opt/demo/bin/spire-agent").read_bytes(),
         }
     return files
+
+
+def migrate_edge_config(base, state):
+    """Bring a pre-isolation delegated install to the current edge configuration.
+
+    Only the derived nginx files are replaced, from the templates this image ships
+    and the install's own origin; the certificate, trust material, database and
+    approval state are never touched. Runs under the bootstrap lock, and the
+    revision marker advances only after every replacement has landed.
+    """
+    marker = state / "edge-config-revision"
+    try:
+        installed = int(marker.read_text()) if marker.exists() else 1
+    except ValueError:
+        raise RuntimeError("Installed edge configuration revision is unreadable. Restore a consistent backup of the installation state volume.") from None
+    if installed == EDGE_CONFIG_REVISION:
+        return
+    if installed > EDGE_CONFIG_REVISION or installed < 1:
+        raise RuntimeError(
+            f"Installed edge configuration revision {installed} is not recognized by this image, which migrates revision 1 to {EDGE_CONFIG_REVISION}. "
+            "Use the image that created the installation or restore a consistent backup."
+        )
+    configs = {
+        "edge": render_edge_config(base, backend=MCP_RELAY_ADDRESS, private_admin=True),
+        "relay": render_relay_config(base),
+    }
+    layouts = {"edge": LAYOUT["edge"], "relay": RELAY_LAYOUT}
+    for directory, body in configs.items():
+        uid, gid, mode, _ = layouts[directory]
+        path = ROOT / directory
+        path.chmod(mode)
+        os.chown(path, uid, gid)
+        write_file(path / "nginx.conf", body, 0o400, uid, gid)
+    write_file(marker, f"{EDGE_CONFIG_REVISION}\n".encode(), 0o400)
+    print(f"Migrated delegated edge configuration from revision {installed} to {EDGE_CONFIG_REVISION}")
 
 
 def install(base):
@@ -378,6 +461,7 @@ def install(base):
     if interactive:
         layout["desktop-fixtures"] = (10002, 10002, 0o700, ("passwords.json",))
     if delegated:
+        layout["relay"] = RELAY_LAYOUT
         layout["approval-operator"] = (OPERATOR_UID, OPERATOR_UID, 0o700, ("signer.key",))
         layout["delegate"] = (0, 0, 0o755, ("approval.pub", "spire-agent"))
         layout["approval-state"] = (DELEGATE_UID, WORKLOAD_UID, 0o700, ())
@@ -389,6 +473,8 @@ def install(base):
         if marker.exists():
             if marker.read_text() != stamp:
                 raise RuntimeError("Demo origin or profile differs from the installed project. Use the original settings or a new project.")
+            if delegated:
+                migrate_edge_config(base, state)
             for directory, (_, _, _, files) in layout.items():
                 if not all((ROOT / directory / filename).is_file() for filename in files):
                     raise RuntimeError(f"Installation input volume {directory} is incomplete. Restore it from a consistent backup.")
@@ -407,6 +493,8 @@ def install(base):
                     mode = 0o555 if filename == "spire-agent" else 0o444
                 write_file(path / filename, config[directory][filename], mode, uid, gid)
         write_file(marker, stamp.encode(), 0o400)
+        if delegated:
+            write_file(state / "edge-config-revision", f"{EDGE_CONFIG_REVISION}\n".encode(), 0o400)
         print("Generated demo PKI, database credential and realm import")
 
 

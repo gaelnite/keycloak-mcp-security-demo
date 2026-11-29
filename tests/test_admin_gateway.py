@@ -11,8 +11,11 @@ the gateway would accept.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import itertools
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -261,7 +264,82 @@ class CheckerTopologyTests(unittest.TestCase):
         self.assertIn(f"proxy_pass http://127.0.0.1:{ADMIN_CHECK_PORT}{ADMIN_CHECK_PATH};", listener)
         self.assertNotIn("127.0.0.1:8800/__delegated_admin_check", listener)
         self.assertNotIn("@ADMIN_CHECK_PORT@", listener)
+        # The trusted edge namespace keeps its loopback listener; the only network
+        # face is the application address, which just the relay can route to.
         self.assertIn("listen 127.0.0.1:8801 ssl;", listener)
+        self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", listener)
+        self.assertNotIn("@", listener)
+
+    def test_the_edge_reaches_mcp_only_through_the_relay_backend(self):
+        edge = bootstrap.render_edge_config(
+            "https://localhost:49443", backend=bootstrap.MCP_RELAY_ADDRESS, private_admin=True,
+        ).decode()
+        self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/healthz;", edge)
+        self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/mcp;", edge)
+        self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", edge)
+        self.assertNotIn("@", edge)
+        # Without the delegated profile there is no private listener and MCP still
+        # shares the edge namespace, so the loopback backend stays.
+        plain = bootstrap.render_edge_config("https://localhost:49443", backend="127.0.0.1", private_admin=False).decode()
+        self.assertIn("proxy_pass http://127.0.0.1:8800/healthz;", plain)
+        self.assertNotIn("8801", plain)
+
+    def test_the_relay_is_fixed_target_in_the_mcp_namespace(self):
+        relay = bootstrap.render_relay_config("https://localhost:49443").decode()
+        # Forward legs: only the two edge listeners, reached at the pinned address.
+        self.assertIn("listen 127.0.0.1:49443;", relay)
+        self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:49443;", relay)
+        self.assertIn("listen 127.0.0.1:8801;", relay)
+        self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:8801;", relay)
+        # Reverse leg: the edge reaches MCP's loopback server, nothing else can.
+        self.assertIn(f"listen {bootstrap.MCP_RELAY_ADDRESS}:8800;", relay)
+        self.assertIn("proxy_pass 127.0.0.1:8800;", relay)
+        self.assertNotIn("@", relay)
+        self.assertNotIn(str(ADMIN_CHECK_PORT), relay)
+        self.assertNotIn("keycloak", relay)
+
+    def test_compose_pins_the_pinned_addresses_into_the_application_network(self):
+        compose = (LAB / "deploy/docker/compose.delegated.yaml").read_text()
+        self.assertIn(f"ipv4_address: {bootstrap.EDGE_APPLICATION_ADDRESS}", compose)
+        self.assertIn(f"ipv4_address: {bootstrap.MCP_RELAY_ADDRESS}", compose)
+        self.assertIn("network_mode: service:mcp-relay", compose)
+        self.assertIn("internal: true", compose)
+        # The relay gets its own config volume: it must not read the edge's TLS key.
+        self.assertIn("relay-config:/tls:ro", compose)
+        self.assertIn("- relay-config:/install/relay", compose)
+
+    def test_edge_config_migration_replaces_only_derived_files_idempotently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in ("edge", "relay", "state"):
+                (root / part).mkdir()
+            (root / "edge" / "edge.crt").write_bytes(b"installed trust material must survive")
+            (root / "edge" / "nginx.conf").write_text("listen 127.0.0.1:8801 ssl; # revision 1\n")
+            revision = root / "state" / "edge-config-revision"
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), mock.patch.object(bootstrap.os, "fchown"):
+                with contextlib.redirect_stdout(io.StringIO()) as first:
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                self.assertIn("Migrated delegated edge configuration from revision 1", first.getvalue())
+                self.assertEqual(revision.read_text().strip(), str(bootstrap.EDGE_CONFIG_REVISION))
+                migrated = (root / "edge" / "nginx.conf").read_text()
+                self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", migrated)
+                self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/healthz;", migrated)
+                self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:8801;", (root / "relay" / "nginx.conf").read_text())
+                self.assertEqual((root / "edge" / "edge.crt").read_bytes(), b"installed trust material must survive")
+                sentinel = migrated + "# unchanged by a repeat\n"
+                (root / "edge" / "nginx.conf").chmod(0o600)
+                (root / "edge" / "nginx.conf").write_text(sentinel)
+                with contextlib.redirect_stdout(io.StringIO()) as second:
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                self.assertEqual(second.getvalue(), "")
+                self.assertEqual((root / "edge" / "nginx.conf").read_text(), sentinel)
+                revision.chmod(0o600)
+                revision.write_text("7\n")
+                with self.assertRaises(RuntimeError):
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                revision.write_text("junk\n")
+                with self.assertRaises(RuntimeError):
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
 
     def test_the_sidecar_container_mounts_no_workload_identity(self):
         lines = (LAB / "deploy/docker/compose.delegated.yaml").read_text().splitlines()

@@ -6,13 +6,16 @@ services:
       - approval-operator:/install/approval-operator
       - approval-state:/install/approval-state
       - delegate:/install/delegate
+      - relay-config:/install/relay
 
   # The private Admin gateway's authorization check.  It answers one question per
   # request — may this bearer perform exactly this method, path and query? — and it
   # answers it outside the MCP process it constrains.  It shares the edge's network
-  # namespace so nginx reaches it on loopback and nothing else can, and it receives no
-  # Workload API socket, no SPIRE executable and no delegate volume: it can verify a
-  # token Keycloak signed, and cannot ask for one.
+  # namespace so nginx reaches it on loopback and nothing else can: delegated MCP
+  # now lives in its own namespace behind the relay, so the process under the
+  # check cannot even open the socket it answers on.  It receives no Workload API
+  # socket, no SPIRE executable and no delegate volume: it can verify a token
+  # Keycloak signed, and cannot ask for one.
   admin-gateway:
     image: ${COMPOSE_PROJECT_NAME}-mcp
     pull_policy: never
@@ -56,10 +59,65 @@ services:
     volumes:
       - delegate:/delegate:ro
 
+  # The edge is the trusted side of the boundary: it reaches the raw Keycloak
+  # upstream on the identity network, hosts the private Admin TLS listener on its
+  # application face, and consults the checker over its own loopback. Only the
+  # MCP relay shares the internal application network, so the private listener is
+  # unreachable from the frontend, the host, or anything MCP can route to.
+  edge:
+    networks:
+      frontend:
+      identity:
+      application:
+        ipv4_address: 172.30.30.2
+
+  # A fixed-target TCP relay in the MCP network namespace: it forwards only
+  # 127.0.0.1:<demo-port> and 127.0.0.1:8801 to the edge's application address,
+  # and carries the edge's ingress back to MCP's loopback listener. TLS still
+  # terminates at the edge, so callers keep the localhost certificate checks and
+  # HTTP authority, and the canonical issuer, resource and Admin audience stand.
+  mcp-relay:
+    image: docker.io/library/nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
+    user: "101:101"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+        restart: true
+    networks:
+      application:
+        ipv4_address: 172.30.30.3
+    entrypoint: [nginx, -c, /tls/admin-relay.conf, -g, "daemon off;"]
+    environment:
+      DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
+    volumes:
+      - relay-config:/tls:ro
+    tmpfs: [/tmp]
+    healthcheck:
+      # Readiness is the relay's whole job: both loopback routes complete a TCP
+      # connection to the edge. The private Admin listener also proves the edge
+      # bound its application address.
+      test: [CMD-SHELL, 'nc -z 127.0.0.1 "$${DEMO_PORT}" && nc -z 127.0.0.1 8801']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # The delegated MCP runs in its own network namespace, joined through the relay.
+  # It keeps the localhost URLs — the relay preserves them byte for byte — but it
+  # can no longer see the edge loopback where the checker answers, the raw
+  # Keycloak upstream on the identity network, or any listener the relay does not
+  # explicitly forward.
   mcp:
     user: "10003:10001"
+    network_mode: service:mcp-relay
     pid: service:spire-agent
     depends_on:
+      mcp-relay:
+        condition: service_healthy
+        restart: true
       spire-agent:
         condition: service_healthy
       admin-gateway:
@@ -121,3 +179,14 @@ volumes:
   approval-operator:
   approval-state:
   delegate:
+  relay-config:
+
+networks:
+  # Internal: no host publishing, no outbound; edge and the MCP relay are the only
+  # members, at the fixed addresses bootstrap renders into the nginx templates.
+  application:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.30.0/28
+
