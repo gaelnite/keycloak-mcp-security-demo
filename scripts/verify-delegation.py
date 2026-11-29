@@ -142,6 +142,19 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
     probe = op("delegation-probe", input=json.dumps({**tokens, "helpdesk_id": helpdesk_id}))
     print(probe.strip())
 
+    def relogin():
+        # Access tokens live 120 s. The gateway-outage and restart phases outlast
+        # that on slower hosts, so mint fresh ones at every phase boundary rather
+        # than turning a runtime artifact into a failed assertion.
+        refreshed = {
+            "users": login(passwords, HELPDESK, [USERS_READ.scope], {USERS_READ.scope})[0],
+            "clients": login(passwords, REALM_ADMIN, [CLIENTS_READ.scope], {CLIENTS_READ.scope})[0],
+            "write": login(passwords, REALM_ADMIN, [USER_LOCALE.scope], {USER_LOCALE.scope})[0],
+            "empty": login(passwords, REALM_ADMIN, [], set())[0],
+        }
+        tokens.update({name: packet["access_token"] for name, packet in refreshed.items()})
+
+    relogin()
     with tls_client() as http:
         user_session = McpSession(http, tokens["users"])
         client_session = McpSession(http, tokens["clients"])
@@ -177,6 +190,7 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
         def sign(request):
             return op("approval-signer", input=json.dumps(request)).strip()
 
+        relogin()
         writer = McpSession(http, tokens["write"])
         writer.visible("set_user_locale")
         for legacy_tool, arguments in (
@@ -216,6 +230,7 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
                 time.sleep(0.3)
             else:
                 raise RuntimeError("MCP did not recover after restart")
+            relogin()
             user_session = McpSession(http, tokens["users"])
             writer = McpSession(http, tokens["write"])
             assert "already been used" in call(writer, new_locale, approval=valid)["error"]
