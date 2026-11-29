@@ -469,6 +469,18 @@ def install(base):
         layout["approval-operator"] = (OPERATOR_UID, OPERATOR_UID, 0o700, ("signer.key",))
         layout["delegate"] = (0, 0, 0o755, ("approval.pub", "spire-agent"))
         layout["approval-state"] = (DELEGATE_UID, WORKLOAD_UID, 0o700, ())
+
+    def seed_volume_markers():
+        # "workload" and "approval-state" are mounted at paths the consuming images
+        # do not ship, so runtimes that initialize empty named volumes from the
+        # container default (podman) would reset bootstrap's ownership on first
+        # use. A seed file keeps the volume non-empty and the permissions intact.
+        for directory in ("workload", *(("approval-state",) if delegated else ())):
+            uid, gid, _, _ = layout[directory]
+            marker_file = ROOT / directory / ".initialized"
+            if not marker_file.exists():
+                write_file(marker_file, b"", 0o660, uid, gid)
+
     state = ROOT / "state"
     state.chmod(0o700)
     marker = state / "origin"
@@ -482,6 +494,7 @@ def install(base):
             for directory, (_, _, _, files) in layout.items():
                 if not all((ROOT / directory / filename).is_file() for filename in files):
                     raise RuntimeError(f"Installation input volume {directory} is incomplete. Restore it from a consistent backup.")
+            seed_volume_markers()
             print("Existing demo installation verified")
             return
         if any((ROOT / "postgres").iterdir()) or any((ROOT / "spire-data").iterdir()):
@@ -496,6 +509,7 @@ def install(base):
                 if directory == "delegate":
                     mode = 0o555 if filename == "spire-agent" else 0o444
                 write_file(path / filename, config[directory][filename], mode, uid, gid)
+        seed_volume_markers()
         write_file(marker, stamp.encode(), 0o400)
         if delegated:
             write_file(state / "edge-config-revision", f"{EDGE_CONFIG_REVISION}\n".encode(), 0o400)

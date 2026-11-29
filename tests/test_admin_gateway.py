@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import io
 import itertools
+import os
 import sys
 import tempfile
 import time
@@ -347,6 +348,32 @@ class CheckerTopologyTests(unittest.TestCase):
                 revision.write_text("junk\n")
                 with self.assertRaises(RuntimeError):
                     bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+
+    def test_install_seeds_markers_only_in_volumes_without_image_mount_points(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in (*bootstrap.LAYOUT, "relay", "approval-operator", "delegate", "approval-state", "desktop-fixtures", "state"):
+                (root / part).mkdir()
+            environment = {"DEMO_PROFILE": "delegated", "DEMO_PORT": "49443"}
+            specs = {
+                **{name: spec[3] for name, spec in bootstrap.LAYOUT.items()},
+                "relay": bootstrap.RELAY_LAYOUT[3],
+                "approval-operator": ("signer.key",),
+                "delegate": ("approval.pub", "spire-agent"),
+                "approval-state": (),
+                "desktop-fixtures": ("passwords.json",),
+            }
+            fake_files = {name: dict.fromkeys(filenames, b"seed") for name, filenames in specs.items()}
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
+                    mock.patch.object(bootstrap.os, "fchown"), \
+                    mock.patch.object(bootstrap, "generated_files", lambda base, **kw: fake_files), \
+                    mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()):
+                bootstrap.install("https://localhost:49443")
+            for part in ("workload", "approval-state"):
+                self.assertTrue((root / part / ".initialized").is_file(), part)
+            # Data directories must stay pristine: initdb and SPIRE refuse a non-empty store.
+            for part in ("postgres", "spire-data", "agent-data"):
+                self.assertEqual(list((root / part).iterdir()), [], part)
 
     def test_the_sidecar_container_mounts_no_workload_identity(self):
         lines = (LAB / "deploy/docker/compose.delegated.yaml").read_text().splitlines()

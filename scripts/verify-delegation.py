@@ -25,6 +25,11 @@ from tool_registry import CLIENTS_READ, LOCALE_FIXTURE_ID, USER_LOCALE, USERS_RE
 def compose(project, port):
     prefix = ["docker", "compose", "-p", project, "-f", "deploy/docker/compose.yaml",
               "-f", "deploy/docker/compose.interactive.yaml", "-f", "deploy/docker/compose.delegated.yaml"]
+    # KC_MCP_COMPOSE_ARGS appends local overlay files or flags (for example a runtime-
+    # specific override on a podman host) without changing the repo's compose files.
+    extra = os.environ.get("KC_MCP_COMPOSE_ARGS", "").strip()
+    if extra:
+        prefix += extra.split(" ")
     environment = {**os.environ, "KC_MCP_DEMO_PORT": str(port)}
 
     def invoke(*args, input=None):
