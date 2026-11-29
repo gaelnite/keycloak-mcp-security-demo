@@ -76,7 +76,7 @@ loopback port 8802 inside the edge's own network namespace and not by MCP: a
 boundary a process draws around itself can be redrawn from inside it. Delegated
 MCP does not share that namespace. It reaches the demo through a
 fixed-target TCP relay in its own namespace that forwards only the configured
-`localhost` origins to the edge's application-network address, so MCP can
+`localhost` origins to the edge service on an internal application network, so MCP can
 neither see the checker, the raw Keycloak upstream nor the edge loopback
 listeners. The sidecar reads
 only the edge CA, receives no Workload API socket or executable, and denies any

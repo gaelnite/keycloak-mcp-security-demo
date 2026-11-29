@@ -264,46 +264,53 @@ class CheckerTopologyTests(unittest.TestCase):
         self.assertIn(f"proxy_pass http://127.0.0.1:{ADMIN_CHECK_PORT}{ADMIN_CHECK_PATH};", listener)
         self.assertNotIn("127.0.0.1:8800/__delegated_admin_check", listener)
         self.assertNotIn("@ADMIN_CHECK_PORT@", listener)
-        # The trusted edge namespace keeps its loopback listener; the only network
-        # face is the application address, which just the relay can route to.
+        # The trusted edge namespace keeps its loopback listener; the network face is
+        # reachable only through the internal application network the relay joins.
         self.assertIn("listen 127.0.0.1:8801 ssl;", listener)
-        self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", listener)
+        self.assertIn("listen 8801 ssl;", listener)
         self.assertNotIn("@", listener)
 
     def test_the_edge_reaches_mcp_only_through_the_relay_backend(self):
         edge = bootstrap.render_edge_config(
-            "https://localhost:49443", backend=bootstrap.MCP_RELAY_ADDRESS, private_admin=True,
+            "https://localhost:49443", backend=bootstrap.MCP_RELAY_BACKEND, private_admin=True,
         ).decode()
-        self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/healthz;", edge)
-        self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/mcp;", edge)
-        self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", edge)
+        self.assertIn(f"set $mcp_backend {bootstrap.MCP_RELAY_BACKEND};", edge)
+        self.assertIn("proxy_pass http://$mcp_backend$uri$is_args$args;", edge)
+        self.assertIn("listen 8801 ssl;", edge)
         self.assertNotIn("@", edge)
         # Without the delegated profile there is no private listener and MCP still
         # shares the edge namespace, so the loopback backend stays.
-        plain = bootstrap.render_edge_config("https://localhost:49443", backend="127.0.0.1", private_admin=False).decode()
-        self.assertIn("proxy_pass http://127.0.0.1:8800/healthz;", plain)
+        plain = bootstrap.render_edge_config(
+            "https://localhost:49443", backend=bootstrap.MCP_LOOPBACK_BACKEND, private_admin=False,
+        ).decode()
+        self.assertIn(f"set $mcp_backend {bootstrap.MCP_LOOPBACK_BACKEND};", plain)
         self.assertNotIn("8801", plain)
 
     def test_the_relay_is_fixed_target_in_the_mcp_namespace(self):
         relay = bootstrap.render_relay_config("https://localhost:49443").decode()
-        # Forward legs: only the two edge listeners, reached at the pinned address.
+        # Forward legs: only the two edge listeners, reached through the pinned name.
+        self.assertIn(f"default {bootstrap.EDGE_SERVICE_NAME};", relay)
         self.assertIn("listen 127.0.0.1:49443;", relay)
-        self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:49443;", relay)
+        self.assertIn("proxy_pass $edge_upstream:49443;", relay)
         self.assertIn("listen 127.0.0.1:8801;", relay)
-        self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:8801;", relay)
+        self.assertIn("proxy_pass $edge_upstream:8801;", relay)
         # Reverse leg: the edge reaches MCP's loopback server, nothing else can.
-        self.assertIn(f"listen {bootstrap.MCP_RELAY_ADDRESS}:8800;", relay)
+        self.assertIn("listen 8800;", relay)
         self.assertIn("proxy_pass 127.0.0.1:8800;", relay)
         self.assertNotIn("@", relay)
         self.assertNotIn(str(ADMIN_CHECK_PORT), relay)
         self.assertNotIn("keycloak", relay)
 
-    def test_compose_pins_the_pinned_addresses_into_the_application_network(self):
+    def test_compose_isolates_the_application_network_without_pinned_addresses(self):
         compose = (LAB / "deploy/docker/compose.delegated.yaml").read_text()
-        self.assertIn(f"ipv4_address: {bootstrap.EDGE_APPLICATION_ADDRESS}", compose)
-        self.assertIn(f"ipv4_address: {bootstrap.MCP_RELAY_ADDRESS}", compose)
         self.assertIn("network_mode: service:mcp-relay", compose)
+        self.assertIn("networks: [frontend, identity, application]", compose)
+        self.assertIn("networks: [application]", compose)
         self.assertIn("internal: true", compose)
+        # Auto-assigned subnets: a fixed pool can collide with the host's docker
+        # address space, and the boundary holds on network membership, not addresses.
+        self.assertNotIn("ipv4_address", compose)
+        self.assertNotIn("subnet:", compose)
         # The relay gets its own config volume: it must not read the edge's TLS key.
         self.assertIn("relay-config:/tls:ro", compose)
         self.assertIn("- relay-config:/install/relay", compose)
@@ -322,9 +329,9 @@ class CheckerTopologyTests(unittest.TestCase):
                 self.assertIn("Migrated delegated edge configuration from revision 1", first.getvalue())
                 self.assertEqual(revision.read_text().strip(), str(bootstrap.EDGE_CONFIG_REVISION))
                 migrated = (root / "edge" / "nginx.conf").read_text()
-                self.assertIn(f"listen {bootstrap.EDGE_APPLICATION_ADDRESS}:8801 ssl;", migrated)
-                self.assertIn(f"proxy_pass http://{bootstrap.MCP_RELAY_ADDRESS}:8800/healthz;", migrated)
-                self.assertIn(f"proxy_pass {bootstrap.EDGE_APPLICATION_ADDRESS}:8801;", (root / "relay" / "nginx.conf").read_text())
+                self.assertIn("listen 8801 ssl;", migrated)
+                self.assertIn(f"set $mcp_backend {bootstrap.MCP_RELAY_BACKEND};", migrated)
+                self.assertIn("proxy_pass $edge_upstream:8801;", (root / "relay" / "nginx.conf").read_text())
                 self.assertEqual((root / "edge" / "edge.crt").read_bytes(), b"installed trust material must survive")
                 sentinel = migrated + "# unchanged by a repeat\n"
                 (root / "edge" / "nginx.conf").chmod(0o600)

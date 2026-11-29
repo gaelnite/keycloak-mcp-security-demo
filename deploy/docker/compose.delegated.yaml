@@ -65,11 +65,7 @@ services:
   # MCP relay shares the internal application network, so the private listener is
   # unreachable from the frontend, the host, or anything MCP can route to.
   edge:
-    networks:
-      frontend:
-      identity:
-      application:
-        ipv4_address: 172.30.30.2
+    networks: [frontend, identity, application]
 
   # A fixed-target TCP relay in the MCP network namespace: it forwards only
   # 127.0.0.1:<demo-port> and 127.0.0.1:8801 to the edge's application address,
@@ -87,9 +83,7 @@ services:
       bootstrap:
         condition: service_completed_successfully
         restart: true
-    networks:
-      application:
-        ipv4_address: 172.30.30.3
+    networks: [application]
     entrypoint: [nginx, -c, /tls/admin-relay.conf, -g, "daemon off;"]
     environment:
       DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
@@ -183,10 +177,8 @@ volumes:
 
 networks:
   # Internal: no host publishing, no outbound; edge and the MCP relay are the only
-  # members, at the fixed addresses bootstrap renders into the nginx templates.
+  # members. The subnet stays auto-assigned so the network cannot collide with a
+  # host's existing docker address pools; members meet on Compose service names.
   application:
     internal: true
-    ipam:
-      config:
-        - subnet: 172.30.30.0/28
 

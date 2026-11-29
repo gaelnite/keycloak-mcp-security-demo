@@ -29,12 +29,14 @@ OPERATOR_UID = 10004
 SVID_TTL = 40
 
 # Delegated isolation topology: the edge and the MCP relay are the only members of
-# the internal application network, at these fixed addresses (pinned together with
-# compose.delegated.yaml by tests/test_admin_gateway.py). Revision 2 of the derived
-# edge configuration moves the private Admin listener to the application face and
-# adds the relay config; revision 1 is the pre-isolation layout.
-EDGE_APPLICATION_ADDRESS = "172.30.30.2"
-MCP_RELAY_ADDRESS = "172.30.30.3"
+# an auto-assigned internal application network, addressed by these Compose service
+# names (pinned together with compose.delegated.yaml by tests/test_admin_gateway.py;
+# no fixed subnet, so the topology cannot collide with a host's docker address pool).
+# Revision 2 of the derived edge configuration exposes the private Admin listener on
+# that network and adds the relay config; revision 1 is the pre-isolation layout.
+EDGE_SERVICE_NAME = "edge"
+MCP_RELAY_BACKEND = "mcp-relay:8800"
+MCP_LOOPBACK_BACKEND = "127.0.0.1:8800"
 EDGE_CONFIG_REVISION = 2
 
 # Each runtime receives only its own artifacts. Public trust files are separate.
@@ -320,18 +322,16 @@ def write_file(path, body, mode, uid=0, gid=0):
 def admin_listener():
     """The private Admin listener, wired to the port the checker sidecar binds."""
     template = (SOURCE / "private-admin.conf").read_text()
-    for token, value in (("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT)), ("@EDGE_APPLICATION_ADDRESS@", EDGE_APPLICATION_ADDRESS)):
-        if token not in template:
-            raise ValueError(f"private-admin.conf must inject {token}")
-        template = template.replace(token, value)
-    return template
+    if "@ADMIN_CHECK_PORT@" not in template:
+        raise ValueError("private-admin.conf must inject the Admin request checker port")
+    return template.replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT))
 
 
 def render_edge_config(base, *, backend, private_admin):
     """The derived edge nginx configuration for one install.
 
     `backend` is where the public server reaches the MCP listener: loopback while
-    MCP shares the edge namespace, the relay's application address when it does not.
+    MCP shares the edge namespace, the relay's service name when it does not.
     """
     template = (SOURCE / "edge.conf").read_text()
     if "@PRIVATE_ADMIN@" not in template or "@MCP_BACKEND@" not in template:
@@ -348,13 +348,12 @@ def render_edge_config(base, *, backend, private_admin):
 def render_relay_config(base):
     """The fixed-target relay that gives the isolated MCP namespace the edge routes."""
     template = (SOURCE / "admin-relay.conf").read_text()
-    for token in ("@PORT@", "@EDGE_APPLICATION_ADDRESS@", "@RELAY_ADDRESS@"):
+    for token in ("@PORT@", "@EDGE_SERVICE_NAME@"):
         if token not in template:
             raise ValueError(f"admin-relay.conf must use {token}")
     return (
         template
-        .replace("@EDGE_APPLICATION_ADDRESS@", EDGE_APPLICATION_ADDRESS)
-        .replace("@RELAY_ADDRESS@", MCP_RELAY_ADDRESS)
+        .replace("@EDGE_SERVICE_NAME@", EDGE_SERVICE_NAME)
         .replace("@PORT@", base.rsplit(":", 1)[1])
         .encode()
     )
@@ -374,7 +373,7 @@ def generated_files(base, *, interactive=False, delegated=False):
     desktop_passwords = None
     if interactive:
         desktop_passwords = {name: secrets.token_urlsafe(32) for name in ("demo-helpdesk", "demo-realm-admin")}
-    edge_config = render_edge_config(base, backend=MCP_RELAY_ADDRESS if delegated else "127.0.0.1", private_admin=delegated)
+    edge_config = render_edge_config(base, backend=MCP_RELAY_BACKEND if delegated else MCP_LOOPBACK_BACKEND, private_admin=delegated)
     files = {
         "edge": {
             "edge.crt": chain_pem(edge_cert),
@@ -436,7 +435,7 @@ def migrate_edge_config(base, state):
             "Use the image that created the installation or restore a consistent backup."
         )
     configs = {
-        "edge": render_edge_config(base, backend=MCP_RELAY_ADDRESS, private_admin=True),
+        "edge": render_edge_config(base, backend=MCP_RELAY_BACKEND, private_admin=True),
         "relay": render_relay_config(base),
     }
     layouts = {"edge": LAYOUT["edge"], "relay": RELAY_LAYOUT}
