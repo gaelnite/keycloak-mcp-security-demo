@@ -16,6 +16,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.test_server_gate import HAVE_MCP
 
@@ -30,6 +31,7 @@ if HAVE_MCP:
 
     import admin_gateway
     import bootstrap
+    import delegation
     import server
     from auth import KeycloakAuthConfig, TokenClaims
     from delegation import (
@@ -227,15 +229,32 @@ class CheckerTopologyTests(unittest.TestCase):
         env = gateway_env()
         config = DelegationConfig.for_gateway(KeycloakAuthConfig.from_env(env), env)
         self.assertFalse(config.can_exchange)
-        delegate = DelegatedAdmin(config, transport=httpx.MockTransport(lambda request: httpx.Response(599)), jwks=object())
+        http_calls: list[httpx.Request] = []
+
+        def refusing_transport(request):
+            http_calls.append(request)
+            return httpx.Response(599)
+
+        delegate = DelegatedAdmin(config, transport=httpx.MockTransport(refusing_transport), jwks=object())
+        self.addCleanup(lambda: asyncio.run(delegate.aclose()))
+        svid_calls: list[tuple] = []
+
+        def spy_fetch_svid(*args):
+            svid_calls.append(args)
+            raise AssertionError("the checker must not reach for a Workload API SVID")
+
         caller = TokenClaims(
             subject="subject-under-test", client_id=DESKTOP, scopes=frozenset({USERS_READ.scope}), realm="lab",
-            admin=False, expires_at=time.time() + 120, issuer=ISSUER, audience=RESOURCE,
+            expires_at=time.time() + 120, issuer=ISSUER, audience=RESOURCE,
             roles=frozenset({USERS_READ.role}), interactive=True,
         )
-        with self.assertRaises(DelegationError) as raised:
+        with mock.patch.object(delegation, "fetch_svid", spy_fetch_svid), self.assertRaises(DelegationError) as raised:
             asyncio.run(delegate.exchange(USERS_READ, caller, "inbound-token"))
+        # The rejection must happen before any side effect: no token-endpoint HTTP and no
+        # SVID retrieval, so the error itself is the only observable behaviour.
         self.assertIn("Workload API", str(raised.exception))
+        self.assertEqual(http_calls, [])
+        self.assertEqual(svid_calls, [])
 
     def test_nginx_points_at_the_injected_sidecar_port(self):
         listener = bootstrap.admin_listener()
