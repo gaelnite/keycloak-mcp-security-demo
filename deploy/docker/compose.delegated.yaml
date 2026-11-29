@@ -84,7 +84,7 @@ services:
         condition: service_completed_successfully
         restart: true
     networks: [application]
-    entrypoint: [nginx, -c, /tls/admin-relay.conf, -g, "daemon off;"]
+    entrypoint: [nginx, -c, /tls/nginx.conf, -g, "daemon off;"]
     environment:
       DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
     volumes:

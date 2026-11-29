@@ -295,7 +295,7 @@ class CheckerTopologyTests(unittest.TestCase):
         self.assertIn("listen 127.0.0.1:8801;", relay)
         self.assertIn("proxy_pass $edge_upstream:8801;", relay)
         # Reverse leg: the edge reaches MCP's loopback server, nothing else can.
-        self.assertIn("listen 8800;", relay)
+        self.assertIn(f"listen {bootstrap.RELAY_REVERSE_PORT};", relay)
         self.assertIn("proxy_pass 127.0.0.1:8800;", relay)
         self.assertNotIn("@", relay)
         self.assertNotIn(str(ADMIN_CHECK_PORT), relay)
@@ -303,7 +303,7 @@ class CheckerTopologyTests(unittest.TestCase):
 
     def test_compose_isolates_the_application_network_without_pinned_addresses(self):
         compose = (LAB / "deploy/docker/compose.delegated.yaml").read_text()
-        self.assertIn("network_mode: service:mcp-relay", compose)
+        self.assertIn(f"network_mode: service:{bootstrap.RELAY_SERVICE_NAME}", compose)
         self.assertIn("networks: [frontend, identity, application]", compose)
         self.assertIn("networks: [application]", compose)
         self.assertIn("internal: true", compose)

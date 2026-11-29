@@ -48,10 +48,12 @@ def exercise(invoke):
 
     def edge_status(port):
         # Ask a loopback listener from inside the edge network namespace, where nginx and
-        # the checker live. The admin-gateway container shares it and carries curl.
+        # the checker live. The || keeps a refused connection reporting status 000 instead
+        # of failing the run: unreachability is sometimes the assertion. The
+        # admin-gateway container shares the namespace and carries curl.
         return invoke(
             "exec", "-T", "admin-gateway", "sh", "-ec",
-            'curl -s -o /dev/null -w "%{http_code}" --max-time 2 "$1"', "sh", f"http://127.0.0.1:{port}{ADMIN_CHECK_PATH}",
+            'curl -s -o /dev/null -w "%{http_code}" --max-time 2 "$1" || true', "sh", f"http://127.0.0.1:{port}{ADMIN_CHECK_PATH}",
         ).strip()
 
     def mcp_curl(url):
@@ -93,9 +95,14 @@ def exercise(invoke):
         finally:
             invoke("up", "-d", "--wait", "--wait-timeout", "120", "admin-gateway")
         # A bare HTTP 200 from the tool call can still carry an MCP tool error, so recovery
-        # is only proven by the projected data itself arriving again.
-        recovered = tool_content(session.call("list_users"))
-        assert isinstance(recovered, list) and any(user.get("username") == HELPDESK for user in recovered), \
+        # is only proven by the projected data itself arriving again. The desktop bearer
+        # lives 120 seconds and the outage probes consume part of it: use a fresh login so
+        # an expiry can never masquerade as a gateway failure.
+        fresh, _ = login(passwords, HELPDESK, [USERS_READ.scope], {USERS_READ.scope})
+        response = McpSession(http, fresh["access_token"]).call("list_users")
+        assert response.status_code == 200
+        recovered = [json.loads(entry["text"]) for entry in response.json()["result"]["content"]]
+        assert any(user.get("username") == HELPDESK for user in recovered), \
             "the gateway did not restore projected Admin reads after the checker recovered"
         print("The gateway failed closed while the checker container was stopped, and served projected reads again after recovery.")
 

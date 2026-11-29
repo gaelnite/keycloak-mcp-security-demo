@@ -35,7 +35,11 @@ SVID_TTL = 40
 # Revision 2 of the derived edge configuration exposes the private Admin listener on
 # that network and adds the relay config; revision 1 is the pre-isolation layout.
 EDGE_SERVICE_NAME = "edge"
-MCP_RELAY_BACKEND = "mcp-relay:8800"
+RELAY_SERVICE_NAME = "mcp-relay"
+# The relay answers the edge's ingress on this port of the shared namespace; MCP's
+# own loopback listener stays on 8800, so neither bind can collide with the other.
+RELAY_REVERSE_PORT = 8803
+MCP_RELAY_BACKEND = f"{RELAY_SERVICE_NAME}:{RELAY_REVERSE_PORT}"
 MCP_LOOPBACK_BACKEND = "127.0.0.1:8800"
 EDGE_CONFIG_REVISION = 2
 
@@ -63,7 +67,7 @@ def origin():
     port = os.environ.get("DEMO_PORT", "49443")
     if not port.isascii() or not port.isdecimal() or not 1024 <= int(port) <= 65535 or str(int(port)) != port:
         raise ValueError("KC_MCP_DEMO_PORT must be a port from 1024 to 65535 without leading zeros")
-    private = {"8801", str(ADMIN_CHECK_PORT)} if os.environ.get("DEMO_PROFILE") == "delegated" else set()
+    private = {"8801", str(ADMIN_CHECK_PORT), str(RELAY_REVERSE_PORT)} if os.environ.get("DEMO_PROFILE") == "delegated" else set()
     if port == "8800" or port in private:
         raise ValueError("The HTTPS port overlaps an internal listener")
     return f"https://localhost:{port}"
@@ -348,12 +352,13 @@ def render_edge_config(base, *, backend, private_admin):
 def render_relay_config(base):
     """The fixed-target relay that gives the isolated MCP namespace the edge routes."""
     template = (SOURCE / "admin-relay.conf").read_text()
-    for token in ("@PORT@", "@EDGE_SERVICE_NAME@"):
+    for token in ("@PORT@", "@EDGE_SERVICE_NAME@", "@RELAY_REVERSE_PORT@"):
         if token not in template:
             raise ValueError(f"admin-relay.conf must use {token}")
     return (
         template
         .replace("@EDGE_SERVICE_NAME@", EDGE_SERVICE_NAME)
+        .replace("@RELAY_REVERSE_PORT@", str(RELAY_REVERSE_PORT))
         .replace("@PORT@", base.rsplit(":", 1)[1])
         .encode()
     )
