@@ -3,7 +3,9 @@
 This profile layers capability-specific Keycloak token exchange and a private
 Admin gateway onto the interactive Docker demo. Use a fresh Compose project and
 unused loopback port. The first install binds its persistent volumes to that
-profile and origin. Run these commands from the repository root.
+profile and origin. Run these commands from the repository root. Rebuilding an
+existing delegated project with this image migrates only the derived edge
+configuration in place; certificate, database and approval state survive.
 
 ```sh
 delegated_demo() {
@@ -70,11 +72,17 @@ REST receives the exchanged token through a private HTTPS gateway. The public
 edge returns 404 on Admin routes. The gateway checks the original HTTP method,
 normalized route and restricted query before forwarding. That check is served by
 a sidecar container, [`mcp/admin_gateway.py`](../mcp/admin_gateway.py), on
-loopback port 8802 and not by MCP: a boundary a process draws around itself can
-be redrawn from inside it. The sidecar shares the edge's network namespace, reads
+loopback port 8802 inside the edge's own network namespace and not by MCP: a
+boundary a process draws around itself can be redrawn from inside it. Delegated
+MCP does not share that namespace. It reaches the demo through a
+fixed-target TCP relay in its own namespace that forwards only the configured
+`localhost` origins to the edge's application-network address, so MCP can
+neither see the checker, the raw Keycloak upstream nor the edge loopback
+listeners. The sidecar reads
 only the edge CA, receives no Workload API socket or executable, and denies any
 request it cannot parse, so an unreachable checker forwards nothing. It binds
-`ADMIN_CHECK_PORT` (8802), the constant bootstrap injects into the listener. MCP builds
+`ADMIN_CHECK_PORT` (8802), the constant bootstrap injects into the listener and
+validates during bootstrap. MCP builds
 the locale update from the approved locale and fixed fixture ID. Keycloak's Admin
 API role checks still apply. Docker administrators and the operator-run
 attestation probe are within this demo's trust boundary.
@@ -85,8 +93,10 @@ attestation probe are within this demo's trust boundary.
 Keycloak **26.8.2** delegated profile with SPIRE **1.16.0**: PKCE logins,
 scope-filtered reads, projected responses, wrong SVID audience/subject,
 unselected and empty grants, cross-scope and cross-realm denials, public Admin
-denials, the Admin route check served by the sidecar rather than MCP, denial
-while that sidecar is stopped, approved locale change/restore, redacted admin
+denials, the Admin route check served by the sidecar rather than MCP, the
+unreachability of checker and raw upstream from MCP's namespace, denial
+while that sidecar is stopped and projected reads again after it recovers,
+approved locale change/restore, redacted admin
 events and replay after MCP restart. This is profile-specific evidence, not a
 general Keycloak guarantee.
 
