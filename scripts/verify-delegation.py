@@ -25,6 +25,11 @@ from tool_registry import CLIENTS_READ, LOCALE_FIXTURE_ID, USER_LOCALE, USERS_RE
 def compose(project, port):
     prefix = ["docker", "compose", "-p", project, "-f", "deploy/docker/compose.yaml",
               "-f", "deploy/docker/compose.interactive.yaml", "-f", "deploy/docker/compose.delegated.yaml"]
+    # KC_MCP_COMPOSE_ARGS appends local overlay files or flags (for example a runtime-
+    # specific override on a podman host) without changing the repo's compose files.
+    extra = os.environ.get("KC_MCP_COMPOSE_ARGS", "").strip()
+    if extra:
+        prefix += extra.split(" ")
     environment = {**os.environ, "KC_MCP_DEMO_PORT": str(port)}
 
     def invoke(*args, input=None):
@@ -46,33 +51,65 @@ def exercise(invoke):
         return invoke("run", "-T", "--rm", "--no-deps", *args, input=input)
 
 
-    def checker_status(port):
-        # Ask the loopback listeners from inside the edge network namespace, as nginx does.
+    def edge_status(port):
+        # Ask a loopback listener from inside the edge network namespace, where nginx and
+        # the checker live. The || keeps a refused connection reporting status 000 instead
+        # of failing the run: unreachability is sometimes the assertion. The
+        # admin-gateway container shares the namespace and carries curl.
         return invoke(
-            "exec", "-T", "mcp", "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-            f"http://127.0.0.1:{port}{ADMIN_CHECK_PATH}",
+            "exec", "-T", "admin-gateway", "sh", "-ec",
+            'curl -s -o /dev/null -w "%{http_code}" --max-time 2 "$1" || true', "sh", f"http://127.0.0.1:{port}{ADMIN_CHECK_PATH}",
         ).strip()
 
-    def checker_lives_outside_mcp():
-        # MCP answers its own port with an authentication challenge: it no longer serves
-        # the Admin check at all. The sidecar answers with a denial, because a request
-        # without the gateway's method/path snapshot is not an Admin request anyone can
-        # reason about, and an unadorned request must never look like a permit.
-        assert checker_status(8800) == "401", "MCP is still answering the Admin request check"
-        assert checker_status(ADMIN_CHECK_PORT) == "403", "the Admin request checker did not deny a bare request"
-        print("The private gateway's check is served outside the MCP process it constrains.")
+    def mcp_curl(url):
+        # Ask from inside MCP's own network namespace. The || keeps a refused connection
+        # reporting status 000 instead of failing the run: unreachability is the point.
+        return invoke(
+            "exec", "-T", "mcp", "sh", "-ec",
+            'curl -s -o /dev/null -w "%{http_code}" --max-time 3 --cacert /trust/edge-ca.pem "$1" || true', "sh", url,
+        ).strip()
+
+    def mcp_isolated_from_checker_and_upstream():
+        # The check answers in the trusted edge namespace: a bare request there is a
+        # denial, because it carries no method/path snapshot to reason about. MCP's own
+        # port is not even open on that loopback — the two no longer share a namespace.
+        assert edge_status(ADMIN_CHECK_PORT) == "403", "the Admin request checker did not deny a bare request"
+        assert edge_status(8800) == "000", "the MCP listener is back inside the edge namespace"
+        # From MCP's side the mirror holds: it answers its own port with an
+        # authentication challenge — it never served the Admin check — but the checker,
+        # the raw Keycloak upstream and even their names are unreachable through the
+        # fixed-target relay, which forwards nothing but the demo port and 8801.
+        assert mcp_curl(f"http://127.0.0.1:8800{ADMIN_CHECK_PATH}") == "401", "MCP is still answering the Admin request check"
+        assert mcp_curl(f"http://127.0.0.1:{ADMIN_CHECK_PORT}{ADMIN_CHECK_PATH}") == "000", "MCP can reach the Admin request checker"
+        assert mcp_curl("http://keycloak:8080/") == "000", "MCP can reach the raw Keycloak upstream"
+        assert mcp_curl("http://admin-gateway:8802/") == "000", "the checker is addressable on the MCP network"
+        # The relay's private Admin route still terminates TLS at the edge, and a request
+        # without the gateway's snapshot is a denial there, not a permit.
+        assert mcp_curl("https://localhost:8801/admin/realms/lab/users") == "403", "the private gateway accepted an unsnapshotted request through the relay"
+        print("MCP's namespace reaches only the relay's two edge routes; the checker and the raw upstream are unreachable from it.")
 
     def gateway_denies_without_the_checker(session):
         # Fail closed: with no checker listening, the gateway forwards nothing, even for a
-        # bearer that was permitted a moment ago.
+        # bearer that was permitted a moment ago. The failed auth subrequest surfaces as an
+        # explicit upstream failure through the relay, not as a silent permit or a 200.
         invoke("stop", "admin-gateway")
         try:
+            assert mcp_curl("https://localhost:8801/admin/realms/lab/users") == "500", "the private gateway answered while its checker was down"
             denied = tool_content(session.call("list_users"))
             assert isinstance(denied, dict) and "error" in denied, "the private gateway forwarded without a checker"
         finally:
             invoke("up", "-d", "--wait", "--wait-timeout", "120", "admin-gateway")
-        assert session.call("list_users").status_code == 200
-        print("The gateway denied Admin traffic while the checker container was stopped, and recovered with it.")
+        # A bare HTTP 200 from the tool call can still carry an MCP tool error, so recovery
+        # is only proven by the projected data itself arriving again. The desktop bearer
+        # lives 120 seconds and the outage probes consume part of it: use a fresh login so
+        # an expiry can never masquerade as a gateway failure.
+        fresh, _ = login(passwords, HELPDESK, [USERS_READ.scope], {USERS_READ.scope})
+        response = McpSession(http, fresh["access_token"]).call("list_users")
+        assert response.status_code == 200
+        recovered = [json.loads(entry["text"]) for entry in response.json()["result"]["content"]]
+        assert any(user.get("username") == HELPDESK for user in recovered), \
+            "the gateway did not restore projected Admin reads after the checker recovered"
+        print("The gateway failed closed while the checker container was stopped, and served projected reads again after recovery.")
 
     def matching_admin_updates():
         raw = invoke(
@@ -105,6 +142,19 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
     probe = op("delegation-probe", input=json.dumps({**tokens, "helpdesk_id": helpdesk_id}))
     print(probe.strip())
 
+    def relogin():
+        # Access tokens live 120 s. The gateway-outage and restart phases outlast
+        # that on slower hosts, so mint fresh ones at every phase boundary rather
+        # than turning a runtime artifact into a failed assertion.
+        refreshed = {
+            "users": login(passwords, HELPDESK, [USERS_READ.scope], {USERS_READ.scope})[0],
+            "clients": login(passwords, REALM_ADMIN, [CLIENTS_READ.scope], {CLIENTS_READ.scope})[0],
+            "write": login(passwords, REALM_ADMIN, [USER_LOCALE.scope], {USER_LOCALE.scope})[0],
+            "empty": login(passwords, REALM_ADMIN, [], set())[0],
+        }
+        tokens.update({name: packet["access_token"] for name, packet in refreshed.items()})
+
+    relogin()
     with tls_client() as http:
         user_session = McpSession(http, tokens["users"])
         client_session = McpSession(http, tokens["clients"])
@@ -120,7 +170,7 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
         assert all(item.keys() <= {"id", "username", "enabled", "locale"} for item in users_content)
         assert all(item.keys() <= {"id", "clientId", "protocol", "enabled"} for item in clients_content)
         assert tool_content(client_session.call("get_client", client_id=DESKTOP_CLIENT_ID))["clientId"] == DESKTOP_CLIENT_ID
-        checker_lives_outside_mcp()
+        mcp_isolated_from_checker_and_upstream()
         gateway_denies_without_the_checker(user_session)
         assert "not entitled" in tool_content(user_session.call("list_clients"))["error"]
         scope_required(client_session.call("list_users"), USERS_READ)
@@ -140,6 +190,7 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
         def sign(request):
             return op("approval-signer", input=json.dumps(request)).strip()
 
+        relogin()
         writer = McpSession(http, tokens["write"])
         writer.visible("set_user_locale")
         for legacy_tool, arguments in (
@@ -179,6 +230,7 @@ WHERE c.client_id = :'requester' AND u.username = 'demo-realm-admin'
                 time.sleep(0.3)
             else:
                 raise RuntimeError("MCP did not recover after restart")
+            relogin()
             user_session = McpSession(http, tokens["users"])
             writer = McpSession(http, tokens["write"])
             assert "already been used" in call(writer, new_locale, approval=valid)["error"]

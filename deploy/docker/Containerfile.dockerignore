@@ -9,3 +9,4 @@
 !delegation_probe.py
 !server.conf
 !agent.conf
+!admin-relay.conf

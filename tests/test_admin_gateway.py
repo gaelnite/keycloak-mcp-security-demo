@@ -11,8 +11,12 @@ the gateway would accept.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import itertools
+import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -261,7 +265,193 @@ class CheckerTopologyTests(unittest.TestCase):
         self.assertIn(f"proxy_pass http://127.0.0.1:{ADMIN_CHECK_PORT}{ADMIN_CHECK_PATH};", listener)
         self.assertNotIn("127.0.0.1:8800/__delegated_admin_check", listener)
         self.assertNotIn("@ADMIN_CHECK_PORT@", listener)
+        # The trusted edge namespace keeps its loopback listener; the network face is
+        # bound through the Compose alias that names only the application interface,
+        # never a wildcard that would also reach the frontend or identity networks.
         self.assertIn("listen 127.0.0.1:8801 ssl;", listener)
+        self.assertIn(f"listen {bootstrap.EDGE_ADMIN_ALIAS}:8801 ssl;", listener)
+        self.assertNotIn("listen 8801 ssl;", listener)
+        self.assertNotIn("@", listener)
+
+    def test_the_edge_reaches_mcp_only_through_the_relay_backend(self):
+        base = "https://localhost:49443"
+        backend = bootstrap.mcp_relay_backend(base)
+        edge = bootstrap.render_edge_config(base, backend=backend, private_admin=True).decode()
+        self.assertIn(f"set $mcp_backend {backend};", edge)
+        self.assertIn("proxy_pass http://$mcp_backend$uri$is_args$args;", edge)
+        self.assertIn(f"listen {bootstrap.EDGE_ADMIN_ALIAS}:8801 ssl;", edge)
+        self.assertNotIn("listen 8801 ssl;", edge)
+        self.assertNotIn("@", edge)
+        # Without the delegated profile there is no private listener and MCP still
+        # shares the edge namespace, so the loopback backend stays.
+        plain = bootstrap.render_edge_config(
+            "https://localhost:49443", backend=bootstrap.MCP_LOOPBACK_BACKEND, private_admin=False,
+        ).decode()
+        self.assertIn(f"set $mcp_backend {bootstrap.MCP_LOOPBACK_BACKEND};", plain)
+        self.assertNotIn("8801", plain)
+
+    def test_the_relay_is_fixed_target_in_the_mcp_namespace(self):
+        relay = bootstrap.render_relay_config("https://localhost:49443").decode()
+        # Forward legs: only the two edge listeners, reached through the pinned name.
+        self.assertIn(f"default {bootstrap.EDGE_SERVICE_NAME};", relay)
+        self.assertIn("listen 127.0.0.1:49443;", relay)
+        self.assertIn("proxy_pass $edge_upstream:49443;", relay)
+        self.assertIn("listen 127.0.0.1:8801;", relay)
+        self.assertIn("proxy_pass $edge_upstream:8801;", relay)
+        # Reverse leg: the edge reaches MCP's loopback server, nothing else can.
+        self.assertIn(f"listen {bootstrap.RELAY_REVERSE_PORT};", relay)
+        self.assertIn("proxy_pass 127.0.0.1:8800;", relay)
+        self.assertNotIn("@", relay)
+        self.assertNotIn(str(ADMIN_CHECK_PORT), relay)
+        self.assertNotIn("keycloak", relay)
+
+    def test_compose_isolates_the_application_network_without_pinned_addresses(self):
+        compose = (LAB / "deploy/docker/compose.delegated.yaml").read_text()
+        self.assertIn(f"network_mode: service:{bootstrap.RELAY_SERVICE_NAME}", compose)
+        # The edge's Admin face is the alias bootstrap binds the listener to, and it
+        # exists only on the internal application network the relay also joins.
+        self.assertIn(f"aliases: [{bootstrap.EDGE_ADMIN_ALIAS}]", compose)
+        self.assertIn("application:", compose)
+        self.assertIn("networks: [application]", compose)
+        self.assertIn("internal: true", compose)
+        # Auto-assigned subnets: a fixed pool can collide with the host's docker
+        # address space, and the boundary holds on network membership, not addresses.
+        self.assertNotIn("ipv4_address", compose)
+        self.assertNotIn("subnet:", compose)
+        # The relay gets its own config volume: it must not read the edge's TLS key.
+        self.assertIn("relay-config:/tls:ro", compose)
+        self.assertIn("- relay-config:/install/relay", compose)
+
+    def test_edge_config_migration_replaces_only_derived_files_idempotently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in ("edge", "relay", "state"):
+                (root / part).mkdir()
+            (root / "edge" / "edge.crt").write_bytes(b"installed trust material must survive")
+            (root / "edge" / "nginx.conf").write_text("listen 127.0.0.1:8801 ssl; # revision 1\n")
+            revision = root / "state" / "edge-config-revision"
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), mock.patch.object(bootstrap.os, "fchown"):
+                with contextlib.redirect_stdout(io.StringIO()) as first:
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                self.assertIn("Migrated delegated edge configuration from revision 1", first.getvalue())
+                self.assertEqual(revision.read_text().strip(), str(bootstrap.EDGE_CONFIG_REVISION))
+                migrated = (root / "edge" / "nginx.conf").read_text()
+                self.assertIn(f"listen {bootstrap.EDGE_ADMIN_ALIAS}:8801 ssl;", migrated)
+                self.assertIn(f"set $mcp_backend {bootstrap.mcp_relay_backend('https://localhost:49443')};", migrated)
+                self.assertIn("proxy_pass $edge_upstream:8801;", (root / "relay" / "nginx.conf").read_text())
+                self.assertEqual((root / "edge" / "edge.crt").read_bytes(), b"installed trust material must survive")
+                sentinel = migrated + "# unchanged by a repeat\n"
+                (root / "edge" / "nginx.conf").chmod(0o600)
+                (root / "edge" / "nginx.conf").write_text(sentinel)
+                with contextlib.redirect_stdout(io.StringIO()) as second:
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                self.assertEqual(second.getvalue(), "")
+                self.assertEqual((root / "edge" / "nginx.conf").read_text(), sentinel)
+                revision.chmod(0o600)
+                revision.write_text("7\n")
+                with self.assertRaises(RuntimeError):
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+                revision.write_text("junk\n")
+                with self.assertRaises(RuntimeError):
+                    bootstrap.migrate_edge_config("https://localhost:49443", root / "state")
+
+    def test_install_seeds_markers_only_in_volumes_without_image_mount_points(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in (*bootstrap.LAYOUT, "relay", "approval-operator", "delegate", "approval-state", "desktop-fixtures", "state"):
+                (root / part).mkdir()
+            environment = {"DEMO_PROFILE": "delegated", "DEMO_PORT": "49443"}
+            specs = {
+                **{name: spec[3] for name, spec in bootstrap.LAYOUT.items()},
+                "relay": bootstrap.RELAY_LAYOUT[3],
+                "approval-operator": ("signer.key",),
+                "delegate": ("approval.pub", "spire-agent"),
+                "approval-state": (),
+                "desktop-fixtures": ("passwords.json",),
+            }
+            fake_files = {name: dict.fromkeys(filenames, b"seed") for name, filenames in specs.items()}
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
+                    mock.patch.object(bootstrap.os, "fchown"), \
+                    mock.patch.object(bootstrap, "generated_files", lambda base, **kw: fake_files), \
+                    mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()):
+                bootstrap.install("https://localhost:49443")
+            for part in ("workload", "approval-state"):
+                self.assertTrue((root / part / ".initialized").is_file(), part)
+            # Data directories must stay pristine: initdb and SPIRE refuse a non-empty store.
+            for part in ("postgres", "spire-data", "agent-data"):
+                self.assertEqual(list((root / part).iterdir()), [], part)
+
+    def test_upgrade_of_an_8803_install_keeps_the_public_origin(self):
+        # The pre-isolation bootstrap accepted demo port 8803. An upgrade in place
+        # must keep that origin (issuer, resource, certificate hostname) and move
+        # only the internal relay reverse leg to the alternate port.
+        self.assertEqual(bootstrap.relay_reverse_port("https://localhost:49443"), bootstrap.RELAY_REVERSE_PORT)
+        self.assertEqual(bootstrap.relay_reverse_port("https://localhost:8803"), bootstrap.RELAY_REVERSE_PORT_ALT)
+        base = "https://localhost:8803"
+        relay = bootstrap.render_relay_config(base).decode()
+        self.assertIn("listen 127.0.0.1:8803;", relay)
+        self.assertIn(f"listen {bootstrap.RELAY_REVERSE_PORT_ALT};", relay)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in ("edge", "relay", "state"):
+                (root / part).mkdir()
+            (root / "edge" / "nginx.conf").write_text("listen 127.0.0.1:8803 ssl; # revision 1\n")
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
+                    mock.patch.object(bootstrap.os, "fchown"), contextlib.redirect_stdout(io.StringIO()) as migrated:
+                bootstrap.migrate_edge_config(base, root / "state")
+            self.assertIn("revision 1 to", migrated.getvalue())
+            edge = (root / "edge" / "nginx.conf").read_text()
+            self.assertIn("listen 8803 ssl;", edge)
+            self.assertIn(f"set $mcp_backend {bootstrap.RELAY_SERVICE_NAME}:{bootstrap.RELAY_REVERSE_PORT_ALT};", edge)
+            # Both configs render from the same selection.
+            self.assertIn(f"listen {bootstrap.RELAY_REVERSE_PORT_ALT};", (root / "relay" / "nginx.conf").read_text())
+        with mock.patch.dict(os.environ, {"DEMO_PROFILE": "delegated", "DEMO_PORT": "8803"}):
+            self.assertEqual(bootstrap.origin(), base)
+        with mock.patch.dict(os.environ, {"DEMO_PROFILE": "delegated", "DEMO_PORT": "8804"}):
+            self.assertEqual(bootstrap.origin(), "https://localhost:8804")
+        for taken in ("8801", "8802"):
+            with mock.patch.dict(os.environ, {"DEMO_PROFILE": "delegated", "DEMO_PORT": taken}), self.assertRaises(ValueError):
+                bootstrap.origin()
+
+    def test_volume_marker_rejects_planted_links_and_preserves_volume_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for part in (*bootstrap.LAYOUT, "relay", "approval-operator", "delegate", "approval-state", "desktop-fixtures", "state"):
+                (root / part).mkdir()
+            environment = {"DEMO_PROFILE": "delegated", "DEMO_PORT": "49443"}
+            specs = {
+                **{name: spec[3] for name, spec in bootstrap.LAYOUT.items()},
+                "relay": bootstrap.RELAY_LAYOUT[3],
+                "approval-operator": ("signer.key",),
+                "delegate": ("approval.pub", "spire-agent"),
+                "approval-state": (),
+                "desktop-fixtures": ("passwords.json",),
+            }
+            fake_files = {name: dict.fromkeys(filenames, b"seed") for name, filenames in specs.items()}
+            with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
+                    mock.patch.object(bootstrap.os, "fchown"), \
+                    mock.patch.object(bootstrap, "generated_files", lambda base, **kw: fake_files), \
+                    mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()):
+                bootstrap.install("https://localhost:49443")
+            replay = root / "approval-state" / "used.sqlite3"
+            replay.write_bytes(b"approval replay state")
+            replay.chmod(0o600)
+            # A marker replaced by a symlink out of the volume must never be written
+            # through: exclusive no-follow creation sees the link and leaves it alone.
+            planted = root / "approval-state" / ".initialized"
+            outside = root / "outside-target"
+            planted.unlink()
+            planted.symlink_to(outside)
+            for _ in range(2):
+                with mock.patch.object(bootstrap, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
+                        mock.patch.object(bootstrap.os, "fchown"), \
+                        mock.patch.object(bootstrap, "generated_files", lambda base, **kw: fake_files), \
+                        mock.patch.dict(os.environ, environment), contextlib.redirect_stdout(io.StringIO()):
+                    bootstrap.install("https://localhost:49443")
+            self.assertFalse(outside.exists(), "bootstrap wrote through a planted symlink")
+            self.assertTrue(planted.is_symlink())
+            self.assertEqual(replay.read_bytes(), b"approval replay state")
+            self.assertEqual(replay.stat().st_mode & 0o777, 0o600)
 
     def test_the_sidecar_container_mounts_no_workload_identity(self):
         lines = (LAB / "deploy/docker/compose.delegated.yaml").read_text().splitlines()

@@ -7,4 +7,4 @@ ENV PYTHONPATH=/app/mcp
 COPY --from=agent /opt/spire/bin/spire-agent /opt/demo/bin/spire-agent
 COPY --from=server /opt/spire/bin/spire-server /opt/demo/bin/spire-server
 COPY --chmod=0444 bootstrap.py register.py workload.py desktop_check.py edge.conf server.conf agent.conf /opt/demo/
-COPY --chmod=0444 private-admin.conf sign_approval.py delegation_probe.py /opt/demo/
+COPY --chmod=0444 private-admin.conf admin-relay.conf sign_approval.py delegation_probe.py /opt/demo/
