@@ -26,6 +26,13 @@ SCOPE = "keycloak.extensions.read"
 WORKLOAD_UID = 10001
 DELEGATE_UID = 10003
 OPERATOR_UID = 10004
+# The Admin gateway process and the group its write Unix socket shares with the
+# edge's nginx worker. The gateway owns the socket directory and the socket; the
+# edge only ever connects to it.
+GATEWAY_UID = 10005
+GATEWAY_GID = 10005
+GATEWAY_SOCKET_GID = 10006
+GATEWAY_SOCKET_PATH = "/run/gateway-socket/write.sock"
 SVID_TTL = 40
 
 # Delegated isolation topology: the edge and the MCP relay are the only members of
@@ -36,7 +43,10 @@ SVID_TTL = 40
 # on the application network and added the relay config; revision 1 is the
 # pre-isolation layout. Revision 3 restricts that listener to loopback plus the
 # edge's application alias and moves the relay reverse leg for installs whose
-# public demo port already occupies 8803.
+# public demo port already occupies 8803. Revision 4 removes the direct PUT write
+# route from the private listener, enumerates the three GET Admin routes and adds
+# the approved-write Unix-socket contract; crossing from any earlier revision is
+# an offline migration (scripts/migrate-approval-gateway.py), never a restart.
 EDGE_SERVICE_NAME = "edge"
 RELAY_SERVICE_NAME = "mcp-relay"
 # Network-scoped Compose alias the edge gives its application interface. nginx
@@ -52,7 +62,7 @@ RELAY_REVERSE_PORT = 8803
 # relay reverse leg instead.
 RELAY_REVERSE_PORT_ALT = 8804
 MCP_LOOPBACK_BACKEND = "127.0.0.1:8800"
-EDGE_CONFIG_REVISION = 3
+EDGE_CONFIG_REVISION = 4
 
 
 def demo_port(base):
@@ -84,6 +94,20 @@ LAYOUT = {
 # The relay's own config volume, delegated profile only: nginx reads nothing but
 # this rendered file, never the edge certificate or key.
 RELAY_LAYOUT = (101, 101, 0o700, ("nginx.conf",))
+
+# The approved-write gateway's volumes, delegated profile only. The gateway state
+# (replay/attempt/rate store) is writable by the gateway alone; the public key is
+# a dedicated read-only mount so the gateway never sees the Workload API
+# executable; the socket directory is owned by the gateway and group-readable for
+# the edge's nginx worker; the clock evidence file is written by the gateway and
+# read by the operator-only signer.
+GATEWAY_STATE_LAYOUT = (GATEWAY_UID, GATEWAY_GID, 0o700, ())
+APPROVAL_PUB_LAYOUT = (0, 0, 0o755, ("approval.pub",))
+GATEWAY_SOCKET_LAYOUT = (GATEWAY_UID, GATEWAY_SOCKET_GID, 0o750, ())
+# Traversable and readable by the operator signer (a different uid): the
+# evidence is public by design — a source, a timestamp and an offset — and the
+# directory is owner-writable, so only the gateway can ever write into it.
+CLOCK_EVIDENCE_LAYOUT = (GATEWAY_UID, GATEWAY_GID, 0o755, ())
 
 
 def origin():
@@ -348,13 +372,17 @@ def write_file(path, body, mode, uid=0, gid=0):
 
 
 def admin_listener():
-    """The private Admin listener, wired to the port the checker sidecar binds."""
+    """The private Admin listener, wired to the checker port and the gateway socket."""
     template = (SOURCE / "private-admin.conf").read_text()
-    if "@ADMIN_CHECK_PORT@" not in template:
-        raise ValueError("private-admin.conf must inject the Admin request checker port")
-    if "@EDGE_ADMIN_ALIAS@" not in template:
-        raise ValueError("private-admin.conf must bind the Admin listener to the edge's application alias")
-    return template.replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT)).replace("@EDGE_ADMIN_ALIAS@", EDGE_ADMIN_ALIAS)
+    for token in ("@ADMIN_CHECK_PORT@", "@EDGE_ADMIN_ALIAS@", "@GATEWAY_SOCKET@"):
+        if token not in template:
+            raise ValueError(f"private-admin.conf must inject {token}")
+    return (
+        template
+        .replace("@ADMIN_CHECK_PORT@", str(ADMIN_CHECK_PORT))
+        .replace("@EDGE_ADMIN_ALIAS@", EDGE_ADMIN_ALIAS)
+        .replace("@GATEWAY_SOCKET@", GATEWAY_SOCKET_PATH)
+    )
 
 
 def render_edge_config(base, *, backend, private_admin):
@@ -436,48 +464,43 @@ def generated_files(base, *, interactive=False, delegated=False):
         files["relay"] = {"nginx.conf": render_relay_config(base)}
         approval = Ed25519PrivateKey.generate()
         files["approval-operator"] = {"signer.key": key_pem(approval)}
+        public_key = approval.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
         files["delegate"] = {
-            "approval.pub": approval.public_key().public_bytes(
-                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
-            ),
+            "approval.pub": public_key,
             "spire-agent": Path("/opt/demo/bin/spire-agent").read_bytes(),
         }
+        # The gateway's own read-only copy of the public key: a dedicated mount
+        # that carries the key and nothing else (no Workload API executable).
+        files["approval-pub"] = {"approval.pub": public_key}
     return files
 
 
-def migrate_edge_config(base, state):
-    """Bring a pre-isolation delegated install to the current edge configuration.
+def _require_current_revision(state):
+    """Fence a legacy delegated install: a restart must never cross the approval boundary.
 
-    Only the derived nginx files are replaced, from the templates this image ships
-    and the install's own origin; the certificate, trust material, database and
-    approval state are never touched. Runs under the bootstrap lock, and the
-    revision marker advances only after every replacement has landed.
+    Revisions 1-3 predate the approved-write gateway. Their replay state, gateway
+    store and rendered configuration must be moved by the offline migrator under
+    its lock and matched backup; this image refuses to serve them and refuses to
+    advance the revision marker on its own.
     """
-    marker = state / "edge-config-revision"
+    revision_file = state / "edge-config-revision"
     try:
-        installed = int(marker.read_text()) if marker.exists() else 1
+        installed = int(revision_file.read_text()) if revision_file.exists() else 1
     except ValueError:
         raise RuntimeError("Installed edge configuration revision is unreadable. Restore a consistent backup of the installation state volume.") from None
     if installed == EDGE_CONFIG_REVISION:
         return
-    if installed > EDGE_CONFIG_REVISION or installed < 1:
+    if 1 <= installed < EDGE_CONFIG_REVISION:
         raise RuntimeError(
-            f"Installed edge configuration revision {installed} is not recognized by this image, which migrates revision 1 to {EDGE_CONFIG_REVISION}. "
-            "Use the image that created the installation or restore a consistent backup."
+            f"Installed edge configuration revision {installed} requires the offline approval-gateway migration to revision {EDGE_CONFIG_REVISION}. "
+            "Stop the installation and run scripts/migrate-approval-gateway.py against these volumes."
         )
-    configs = {
-        "edge": render_edge_config(base, backend=mcp_relay_backend(base), private_admin=True),
-        "relay": render_relay_config(base),
-    }
-    layouts = {"edge": LAYOUT["edge"], "relay": RELAY_LAYOUT}
-    for directory, body in configs.items():
-        uid, gid, mode, _ = layouts[directory]
-        path = ROOT / directory
-        path.chmod(mode)
-        os.chown(path, uid, gid)
-        write_file(path / "nginx.conf", body, 0o400, uid, gid)
-    write_file(marker, f"{EDGE_CONFIG_REVISION}\n".encode(), 0o400)
-    print(f"Migrated delegated edge configuration from revision {installed} to {EDGE_CONFIG_REVISION}")
+    raise RuntimeError(
+        f"Installed edge configuration revision {installed} is not recognized by this image, which serves revision {EDGE_CONFIG_REVISION}. "
+        "Use the image that created the installation or restore a consistent backup."
+    )
 
 
 def install(base):
@@ -495,17 +518,24 @@ def install(base):
         layout["approval-operator"] = (OPERATOR_UID, OPERATOR_UID, 0o700, ("signer.key",))
         layout["delegate"] = (0, 0, 0o755, ("approval.pub", "spire-agent"))
         layout["approval-state"] = (DELEGATE_UID, WORKLOAD_UID, 0o700, ())
+        layout["gateway-state"] = GATEWAY_STATE_LAYOUT
+        layout["approval-pub"] = APPROVAL_PUB_LAYOUT
+        layout["gateway-socket"] = GATEWAY_SOCKET_LAYOUT
+        layout["clock-evidence"] = CLOCK_EVIDENCE_LAYOUT
 
     def seed_volume_markers():
-        # "workload" and "approval-state" are mounted at paths the consuming images
-        # do not ship, so runtimes that initialize empty named volumes from the
-        # container default (podman) would reset bootstrap's ownership on first
-        # use. A seed file keeps the volume non-empty and the permissions intact.
-        # The approval volume is writable by the MCP user, so the marker is created
+        # These volumes are mounted at paths the consuming images do not ship, so
+        # runtimes that initialize empty named volumes from the container default
+        # (podman) would reset bootstrap's ownership on first use. A seed file
+        # keeps the volume non-empty and the permissions intact. The approval and
+        # gateway volumes are writable by their consuming uids, so the marker is created
         # exclusively and without following symlinks, relative to an opened
         # directory handle: a planted link or entry is never opened for writing,
         # and ownership and mode apply only to the descriptor just created.
-        for directory in ("workload", *(("approval-state",) if delegated else ())):
+        seeded = ["workload"]
+        if delegated:
+            seeded += ["approval-state", "gateway-state", "gateway-socket", "clock-evidence"]
+        for directory in seeded:
             uid, gid, _, _ = layout[directory]
             handle = os.open(ROOT / directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
@@ -531,7 +561,7 @@ def install(base):
             if marker.read_text() != stamp:
                 raise RuntimeError("Demo origin or profile differs from the installed project. Use the original settings or a new project.")
             if delegated:
-                migrate_edge_config(base, state)
+                _require_current_revision(state)
             for directory, (_, _, _, files) in layout.items():
                 if not all((ROOT / directory / filename).is_file() for filename in files):
                     raise RuntimeError(f"Installation input volume {directory} is incomplete. Restore it from a consistent backup.")
@@ -549,6 +579,10 @@ def install(base):
                 mode = 0o444 if directory == "trust" else 0o400
                 if directory == "delegate":
                     mode = 0o555 if filename == "spire-agent" else 0o444
+                if directory == "approval-pub":
+                    # The gateway reads this public copy as its own uid; a public
+                    # key carries no secret, and the mount is read-only anyway.
+                    mode = 0o444
                 write_file(path / filename, config[directory][filename], mode, uid, gid)
         seed_volume_markers()
         write_file(marker, stamp.encode(), 0o400)

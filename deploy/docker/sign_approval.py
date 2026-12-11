@@ -1,6 +1,12 @@
-"""Sign an operator-reviewed locale approval provided on stdin."""
+"""Sign an operator-reviewed locale approval provided on stdin.
+
+Signing is gated on fresh clock-sync evidence: without it the signer cannot
+know that its 90-second TTL binds to the same time the gateway will verify
+against, so a missing, stale or skewed evidence file disables signing.
+"""
 
 import json
+import os
 import re
 import secrets
 import sys
@@ -11,7 +17,25 @@ import jwt
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from bootstrap import origin
+from clock_evidence import (
+    DEFAULT_MAX_AGE_SECONDS,
+    DEFAULT_SKEW_BUDGET_SECONDS,
+    ClockEvidenceError,
+    load_evidence,
+)
 from tool_registry import LOCALE_FIXTURE_ID, LOCALES
+
+
+def require_clock_evidence() -> None:
+    """Fail closed unless the shared evidence file is fresh and within budget."""
+    try:
+        load_evidence(
+            os.environ.get("KC_MCP_CLOCK_EVIDENCE_FILE", "/clock/evidence.json").strip() or "/clock/evidence.json",
+            max_age=float(os.environ.get("KC_MCP_CLOCK_MAX_AGE", "") or DEFAULT_MAX_AGE_SECONDS),
+            skew_budget=float(os.environ.get("KC_MCP_CLOCK_SKEW_BUDGET", "") or DEFAULT_SKEW_BUDGET_SECONDS),
+        )
+    except (ClockEvidenceError, OSError, ValueError) as exc:
+        raise SystemExit("clock evidence is missing, stale or skewed; signing is disabled") from exc
 
 
 def sign(request, key, *, resource):
@@ -32,6 +56,7 @@ def sign(request, key, *, resource):
 
 if __name__ == "__main__":
     try:
+        require_clock_evidence()
         data = sys.stdin.read(4097)
         if len(data) > 4096:
             raise ValueError("Approval request exceeds 4096 characters")

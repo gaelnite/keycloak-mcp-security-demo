@@ -251,12 +251,19 @@ def _error(message: str, *, policy_id: str, decision: Any | None = None) -> dict
 
 
 def _delegated_approval(runtime: Runtime, user: UserPrincipal, spec: ToolSpec, arguments: dict[str, Any]):
+    """Pure-check the approval and retain the proof for the post-Cedar delegated write.
+
+    Consumption belongs to the gateway, which spends the id atomically with the
+    durable write attempt.  A denial here — including the Cedar denial that
+    follows — therefore leaves zero consumed IDs, and the same proof can only
+    ever reach the write once Cedar has allowed this call.
+    """
     verifier = runtime.config.approval
     if not runtime.config.writes_enabled or verifier is None:
-        return _error("Delegated writes are disabled", policy_id=spec.policy_id), None
+        return _error("Delegated writes are disabled", policy_id=spec.policy_id), None, ""
     target, locale = arguments["user_id"], arguments["locale"]
     if target != LOCALE_FIXTURE_ID or locale not in LOCALES:
-        return _user_denial(runtime, user, spec, "target_denied", "Only the demo fixture and supported locales may be changed"), None
+        return _user_denial(runtime, user, spec, "target_denied", "Only the demo fixture and supported locales may be changed"), None, ""
     token = arguments.pop("approval", "")
     if not token:
         result = _user_denial(runtime, user, spec, "approval_missing", "An operator approval is required for this locale change")
@@ -264,15 +271,17 @@ def _delegated_approval(runtime: Runtime, user: UserPrincipal, spec: ToolSpec, a
             "subject": user.id, "realm": user.realm, "tool": spec.name, "action": spec.tier,
             "target": target, "locale": locale, "resource": runtime.config.auth.audience,
         }
-        return result, None
+        return result, None, ""
     try:
-        facts = verifier.verify(token, tool=spec.name, action=spec.tier, target=target, subject=user.id, realm=user.realm, locale=locale)
+        approval = verifier.verify_claims(
+            token, tool=spec.name, action=spec.tier, target=target, subject=user.id, realm=user.realm, locale=locale
+        )
     except ApprovalError as exc:
         # The verifier parsed and rejected a real approval, so its public jti is
         # available and belongs in the record: SEC-04 requires every approval
         # rejection to be traceable to the exact single-use token.
-        return _user_denial(runtime, user, spec, "approval_rejected", str(exc), jti=exc.jti), None
-    return None, facts.to_pep()
+        return _user_denial(runtime, user, spec, "approval_rejected", str(exc), jti=exc.jti), None, ""
+    return None, approval.to_pep(), token
 
 
 async def _authorized_call(spec: ToolSpec, **kwargs: Any) -> Any:
@@ -333,10 +342,11 @@ async def _authorized_call(spec: ToolSpec, **kwargs: Any) -> Any:
             client_id=claims.client_id,
         )
     approval = None
+    proof = ""
     if spec.write:
         if user is None:
             return _error("Writes require an interactive user", policy_id=spec.policy_id)
-        denied, approval = _delegated_approval(runtime, user, spec, kwargs)
+        denied, approval, proof = _delegated_approval(runtime, user, spec, kwargs)
         if denied is not None:
             return denied
     decision = await runtime.pep.authorize_async(
@@ -347,6 +357,8 @@ async def _authorized_call(spec: ToolSpec, **kwargs: Any) -> Any:
         approval=approval,
     )
     if not decision.allowed:
+        # A Cedar denial consumes nothing: the proof never left this process and
+        # no gateway write was attempted.
         return _error(
             "Cedar denied this tool call; see policy_id/reasons and the audit log",
             policy_id=spec.policy_id,
@@ -361,7 +373,7 @@ async def _authorized_call(spec: ToolSpec, **kwargs: Any) -> Any:
             )
         kwargs.pop("realm", None)
         try:
-            return await runtime.delegation.dispatch(spec, claims, current_token(), **kwargs)
+            return await runtime.delegation.dispatch(spec, claims, current_token(), approval=proof, **kwargs)
         except DelegationError as exc:
             return _error(str(exc), policy_id=spec.policy_id)
     impl = TOOL_IMPLS[spec.name]

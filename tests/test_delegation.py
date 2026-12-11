@@ -18,6 +18,9 @@ if HAVE_MCP:
     from auth import KeycloakAuthConfig, TokenClaims
     from delegation import (
         ACCESS_TOKEN_TYPE,
+        ADMIN_WRITE_PATH,
+        GATEWAY_PROTOCOL_VERSION,
+        PROTOCOL_HEADER,
         DelegatedAdmin,
         DelegationConfig,
         DelegationError,
@@ -77,6 +80,125 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.aclose)
         return client
 
+    def write_provider(self, exchanged, *, write_response):
+        def upstream(request):
+            self.calls.append(request)
+            if request.url.path.endswith("/token"):
+                return httpx.Response(200, json={
+                    "access_token": exchanged, "token_type": "Bearer", "issued_token_type": ACCESS_TOKEN_TYPE,
+                })
+            return write_response(request)
+        client = DelegatedAdmin(self.config, transport=httpx.MockTransport(upstream), jwks=self)
+        self.addAsyncCleanup(client.aclose)
+        return client
+
+    def write_setup(self, exchanged):
+        caller = TokenClaims(
+            subject="subject", client_id=DESKTOP, scopes=frozenset({USER_LOCALE.scope}), realm="lab",
+            expires_at=time.time() + 120, issuer=ISSUER, audience=RESOURCE,
+            roles=frozenset({USER_LOCALE.role}), interactive=True,
+        )
+        bearer = self.token(azp=USER_LOCALE.requester_audience(RESOURCE), scope=f"kc-admin-api {USER_LOCALE.scope}")
+        return caller, bearer
+
+    async def test_approved_write_sends_the_exact_envelope(self):
+        caller, bearer = self.write_setup(None)
+        provider = self.write_provider(
+            bearer,
+            write_response=lambda request: httpx.Response(
+                200, headers={PROTOCOL_HEADER: str(GATEWAY_PROTOCOL_VERSION)}, json={"updated": True}
+            ),
+        )
+        with patch("delegation.fetch_svid", return_value="fixture-workload-assertion"):
+            result = await provider.dispatch(
+                TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+            )
+        self.assertEqual(result, {"updated": True, "user_id": LOCALE_FIXTURE_ID, "locale": "de"})
+        exchange, write = self.calls
+        self.assertEqual(write.method, "POST")
+        self.assertEqual(str(write.url), "https://localhost:8801/__approved_locale_write")
+        self.assertEqual(write.content, b"")
+        self.assertEqual(write.headers["authorization"], f"Bearer {bearer}")
+        self.assertEqual(write.headers["x-operator-approval"], "proof-token")
+        self.assertEqual(write.headers["x-approved-locale"], "de")
+        # Nothing in the envelope names a target, an upstream URL or a document.
+        self.assertNotIn(LOCALE_FIXTURE_ID, str(write.url))
+
+    async def test_write_without_a_proof_is_refused_before_the_network(self):
+        caller, bearer = self.write_setup(None)
+        provider = self.write_provider(bearer, write_response=lambda request: httpx.Response(599))
+        with patch("delegation.fetch_svid") as fetched, self.assertRaises(DelegationError) as raised:
+            await provider.dispatch(TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, user_id=LOCALE_FIXTURE_ID, locale="de")
+        self.assertIn("approval is required", str(raised.exception))
+        fetched.assert_not_called()
+        self.assertEqual(self.calls, [])
+
+    async def test_gateway_protocol_mismatch_surfaces_unknown(self):
+        caller, bearer = self.write_setup(None)
+        provider = self.write_provider(bearer, write_response=lambda request: httpx.Response(200, json={"updated": True}))
+        with patch("delegation.fetch_svid", return_value="fixture-workload-assertion"), self.assertRaises(DelegationError) as raised:
+                await provider.dispatch(
+                    TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+                )
+        self.assertIn("outcome is unknown", str(raised.exception))
+
+    async def test_gateway_denials_map_to_fixed_operator_messages(self):
+        caller, bearer = self.write_setup(None)
+        for status, reason, expected in (
+            (409, "approval_replayed", "already been used"),
+            (409, "unresolved_attempt", "unresolved gateway write attempt"),
+            (429, "rate_limited", "rate limit"),
+            (503, "clock_unavailable", "clock-sync evidence"),
+            (504, "upstream_unknown", "outcome is unknown"),
+            (502, "upstream_rejected", "Keycloak refused"),
+            (502, "", "indeterminate"),
+            (500, "", "indeterminate"),
+            (404, "", "refused the approved write"),
+        ):
+            with self.subTest(status=status, reason=reason):
+                self.calls.clear()
+                provider = self.write_provider(
+                    bearer,
+                    write_response=lambda request, status=status, reason=reason: httpx.Response(
+                        status, json={"error": reason} if reason else {}
+                    ),
+                )
+                with patch("delegation.fetch_svid", return_value="fixture-workload-assertion"), self.assertRaises(DelegationError) as raised:
+                        await provider.dispatch(
+                            TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+                        )
+                self.assertIn(expected, str(raised.exception))
+
+    async def test_lost_gateway_response_surfaces_unknown_and_is_never_retried(self):
+        caller, bearer = self.write_setup(None)
+
+        def lost(request):
+            raise httpx.ReadError("the response never arrived")
+
+        provider = self.write_provider(bearer, write_response=lost)
+        with patch("delegation.fetch_svid", return_value="fixture-workload-assertion"), self.assertRaises(DelegationError) as raised:
+                await provider.dispatch(
+                    TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+                )
+        self.assertIn("outcome is unknown", str(raised.exception))
+        # Exactly one envelope was sent: no layer resubmits automatically.
+        self.assertEqual([request.url.path for request in self.calls],
+                         ["/realms/lab/protocol/openid-connect/token", "/__approved_locale_write"])
+
+    async def test_unreachable_gateway_is_definitive_not_unknown(self):
+        caller, bearer = self.write_setup(None)
+
+        def refused(request):
+            raise httpx.ConnectError("connection refused")
+
+        provider = self.write_provider(bearer, write_response=refused)
+        with patch("delegation.fetch_svid", return_value="fixture-workload-assertion"), self.assertRaises(DelegationError) as raised:
+                await provider.dispatch(
+                    TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+                )
+        self.assertIn("unreachable", str(raised.exception))
+        self.assertNotIn("unknown", str(raised.exception))
+
     async def test_verified_distinct_token_and_projection(self):
         exchanged = self.token()
         provider = self.provider(exchanged)
@@ -112,14 +234,17 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         fetched.assert_not_called()
         self.assertEqual(self.calls, [])
 
-    def test_locale_operation_controls_exact_target_body_and_gateway_method(self):
+    def test_locale_operation_uses_the_write_envelope_and_the_put_route_is_gone(self):
         spec = TOOLS_BY_NAME["set_user_locale"]
         operation = operation_for(spec, user_id=LOCALE_FIXTURE_ID, locale="de")
-        self.assertEqual(operation.body, {"attributes": {"locale": ["de"]}})
+        # The gateway builds the upstream PUT itself; MCP only sends the envelope.
+        self.assertEqual((operation.method, operation.path), ("POST", ADMIN_WRITE_PATH))
+        self.assertIsNone(operation.body)
         self.assertIsNone(operation.query)
-        path = self.config.admin_path + operation.path
-        self.assertEqual(gateway_capability(self.config.admin_path, "PUT", path), USER_LOCALE)
+        path = self.config.admin_path + f"/users/{LOCALE_FIXTURE_ID}"
+        self.assertIsNone(gateway_capability(self.config.admin_path, "PUT", path))
         self.assertEqual(gateway_capability(self.config.admin_path, "GET", path), USERS_READ)
         self.assertIsNone(gateway_capability(self.config.admin_path, "POST", path))
+        self.assertIsNone(gateway_capability(self.config.admin_path, "POST", ADMIN_WRITE_PATH))
         with self.assertRaises(DelegationError):
             operation_for(spec, user_id="unmanaged", locale="de")

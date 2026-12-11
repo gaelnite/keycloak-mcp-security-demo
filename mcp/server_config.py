@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-from approval import ApprovalError, ApprovalVerifier, SqliteJtiStore
+from approval import ApprovalError, ApprovalVerifier
 from auth import KeycloakAuthConfig
 from delegation import DelegationConfig
 from tool_registry import TOOLS_BY_NAME
@@ -63,11 +63,25 @@ class ServerConfig:
             if unknown := tool_allowlist.difference(TOOLS_BY_NAME):
                 raise ConfigError("KC_MCP_TOOL_ALLOWLIST contains unknown tools: " + ", ".join(sorted(unknown)))
         delegation = DelegationConfig.from_env(auth, values)
-        if delegation is not None and writes_enabled and (
-            not isinstance(approval.jti_store, SqliteJtiStore)
-            or approval.audience != auth.audience or approval.max_ttl > 120
+        # The delegated MCP verifier needs nothing but the public key and the
+        # issuer/audience/TTL it was deployed with: replay consumption is the
+        # gateway's durable job, so a writer store configured on this side is
+        # an accident to reject, not a fallback to honour.
+        if (
+            delegation is not None
+            and writes_enabled
+            and (
+                approval is None
+                or approval.jti_store is not None
+                or approval.audience != auth.audience
+                or approval.max_ttl > 120
+            )
         ):
-            raise ConfigError("Delegated writes require resource-bound approval up to 120 seconds and a durable replay database")
+            raise ConfigError(
+                "Delegated writes require resource-bound approval with the public key, issuer, "
+                "audience and a TTL up to 120 seconds; the durable replay store belongs to the "
+                "gateway, so KC_MCP_APPROVAL_REPLAY_DB must not be configured for the MCP verifier"
+            )
         return cls(
             auth=auth,
             base_url=base_url,

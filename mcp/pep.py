@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from identities import oidc_entity_id
 from tool_registry import READ, WRITE, ToolSpec
 
 HERE = Path(__file__).resolve().parent
@@ -141,9 +142,10 @@ class UserPrincipal:
     @property
     def id(self) -> str:
         # Stable for audit: the same subject under the same issuer is always the same
-        # entity id, so a scope or role change shows up as an attribute change.
-        origin = json.dumps([self.issuer, self.subject]).encode("ascii")
-        return "oidc:" + hashlib.sha256(origin).hexdigest()
+        # entity id, so a scope or role change shows up as an attribute change. The
+        # derivation is shared with the Admin gateway so an approval bound to this id
+        # can be re-derived from a verified exchanged token and compared offline.
+        return oidc_entity_id(self.issuer, self.subject)
 
     def to_pdp(self) -> dict[str, Any]:
         return {

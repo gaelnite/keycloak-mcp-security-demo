@@ -24,6 +24,10 @@ Use `stop` to pause and preserve the installation. Re-run the same `up --build -
 resume it. `down` removes containers and networks; keep named volumes by omitting `-v`. Do not reuse a
 project's volumes with another profile or origin.
 
+A delegated installation at edge configuration revision 1–3 must be migrated offline before the
+gateway serves it again; the coordinated procedure, backup and recovery rules are in the
+[revision 3 → 4 migration runbook](runbooks/migrate-approval-gateway.md).
+
 ## Backup and restore
 
 Back up the complete set of named volumes for a project together. They contain the realm database,
@@ -44,6 +48,7 @@ signing-key rollover.
 | Client rejects HTTPS | Export and trust the generated edge CA for this installation; do not disable certificate verification |
 | MCP returns a scope denial | Recheck the selected scope and role in the token; the interactive guide describes eligible grants |
 | Admin call fails | Confirm the delegated profile is active and repeat the delegated verification; the interactive profile intentionally disables Admin dispatch |
+| An approved locale write is blocked by an unresolved attempt | Inspect with `--unresolved`, verify the fixture and Admin events, then reconcile; see the [migration runbook](runbooks/migrate-approval-gateway.md) |
 
 The [archived systemd/Podman runbook](https://github.com/gaelnite/keycloak-mcp-security-demo/blob/archive/legacy-podman-26.8.1/docs/AUTOMATION.md)
 covers the historical script-issued SVID fixture.
