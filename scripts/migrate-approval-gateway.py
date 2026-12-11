@@ -56,8 +56,11 @@ def run(prefix: list[str], environment: dict, *args: str, timeout: int = 300) ->
     process = subprocess.run(prefix + list(args), cwd=ROOT, env=environment,  # noqa: S603
                              text=True, capture_output=True, check=False, timeout=timeout)
     if process.returncode:
-        # stdout/stderr can carry database or key material; never print them.
-        raise RuntimeError(f"docker command failed with exit status {process.returncode} (output withheld)")
+        # stdout can carry database or key material and is never printed; stderr
+        # from the docker CLI or the in-container command is diagnostic-safe.
+        detail = (process.stderr or "").strip()[-1200:]
+        raise RuntimeError(
+            f"docker command failed with exit status {process.returncode}: {detail or '(no stderr)'}")
     return process.stdout
 
 
@@ -147,11 +150,22 @@ def main() -> int:
     }
     try:
         if postgres_up:
-            run(prefix, environment, "exec", "-T", "postgres", "sh", "-ec",
-                'export PGPASSWORD=$(cat /run/db-secret/application-password); '
-                'exec pg_dump -U keycloak -d keycloak -Fc -f /tmp/keycloak-db.dump', timeout=600)
-            run(prefix, environment, "cp", "postgres:/tmp/keycloak-db.dump", str(backup_dir / "keycloak-db.dump"))
-            os.chmod(backup_dir / "keycloak-db.dump", 0o600)
+            # /tmp inside the postgres image is a tmpfs the daemon's copy API
+            # cannot read back, so stream the dump to the host over stdout
+            # instead of writing a file in the container and copying it out.
+            dump_path = backup_dir / "keycloak-db.dump"
+            with dump_path.open("wb") as dump_fh:
+                dump = subprocess.run(  # noqa: S603, S607
+                    prefix + ["exec", "-T", "postgres", "sh", "-ec",
+                              'export PGPASSWORD=$(cat /run/db-secret/application-password); '
+                              'exec pg_dump -h 127.0.0.1 -U keycloak -d keycloak -Fc'],
+                    cwd=ROOT, env=environment, stdout=dump_fh,
+                    stderr=subprocess.PIPE, check=False, timeout=600)
+            if dump.returncode:
+                raise RuntimeError(
+                    f"pg_dump failed with exit status {dump.returncode}: "
+                    f"{(dump.stderr or b'').decode(errors='replace').strip()[-800:]}")
+            os.chmod(dump_path, 0o600)
             manifest["keycloak_db_dump"] = True
         with tempfile.TemporaryDirectory(prefix="migration-overlay-") as overlay_dir:
             overlay = Path(overlay_dir) / "backup-mount.yaml"
