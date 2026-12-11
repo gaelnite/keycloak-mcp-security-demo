@@ -43,6 +43,7 @@ ADMIN_WRITE_PATH = "/__approved_locale_write"
 # be mistaken for an approved-write endpoint.
 GATEWAY_PROTOCOL_VERSION = 2
 PROTOCOL_HEADER = "x-kc-mcp-gateway-protocol"
+ADMIN_READY_PATH = "/__gateway_readiness"
 ATTEMPT_HEADER = "x-kc-mcp-gateway-attempt"
 # A process holding any of these can obtain a JWT-SVID and therefore request an
 # exchange.  The checker must not, so `for_gateway` refuses them outright.
@@ -393,13 +394,13 @@ class DelegatedAdmin:
     async def dispatch(self, spec: ToolSpec, caller: TokenClaims, inbound: str, *, approval: str = "", **arguments: Any) -> Any:
         capability = spec.capability
         operation = operation_for(spec, **arguments)
-        if operation.method == "POST" and operation.path == ADMIN_WRITE_PATH and not approval:
-            # Fail before spending an exchange: the write envelope is never built
-            # without the proof that authorizes it.
-            raise DelegationError("An operator approval is required for the locale write")
-        token = await self.exchange(capability, caller, inbound)
         if operation.method == "POST" and operation.path == ADMIN_WRITE_PATH:
+            if not approval:
+                raise DelegationError("An operator approval is required for the locale write")
+            await self._require_write_gateway()
+            token = await self.exchange(capability, caller, inbound)
             return await self._approved_locale_write(token, approval=approval, locale=arguments["locale"])
+        token = await self.exchange(capability, caller, inbound)
         response = await self._json(
             operation.method, self.config.private_origin + self.config.admin_path + operation.path,
             status=200, params=operation.query,
@@ -416,6 +417,32 @@ class DelegatedAdmin:
                 raise DelegationError("No unique client matched the requested identifier")
             return exact[0]
         return results
+
+    async def _require_write_gateway(self) -> None:
+        """Check the protocol over the pinned private TLS connection before exchanging a write token."""
+        try:
+            async with asyncio.timeout(5), self._http.stream(
+                "GET", self.config.private_origin + ADMIN_READY_PATH
+            ) as response:
+                if response.status_code not in (200, 503):
+                    raise DelegationError("The private gateway did not report a compatible write protocol")
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 1024:
+                        raise DelegationError("The private gateway readiness report was oversized")
+                report = json.loads(body)
+                ready = response.status_code == 200
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise DelegationError("The private gateway readiness check failed before dispatch") from exc
+        if not isinstance(report, dict) or report.get("protocol") != GATEWAY_PROTOCOL_VERSION:
+            raise DelegationError("The private gateway did not report a compatible write protocol")
+        if report.get("clock") is not True:
+            raise DelegationError("The gateway could not establish fresh clock-sync evidence; writes are disabled")
+        if report.get("store") is not True:
+            raise DelegationError("The gateway replay store is unavailable; the write was not dispatched")
+        if not ready or report.get("socket") is not True:
+            raise DelegationError("The private gateway is not ready for an approved write")
 
     async def _approved_locale_write(self, token: str, *, approval: str, locale: str) -> dict[str, Any]:
         """Send the one approved-write envelope; the gateway builds the upstream PUT.

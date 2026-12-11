@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -272,6 +273,7 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.actor = oidc_entity_id(ISSUER, self.SUBJECT)
         self.other_actor = oidc_entity_id(ISSUER, self.OTHER_SUBJECT)
         self.upstream_calls: list[httpx.Request] = []
+        self.profile_reads: list[httpx.Request] = []
         self.upstream_status = 204
         self.upstream_error: Exception | None = None
         directory = tempfile.TemporaryDirectory()
@@ -279,13 +281,13 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(directory.name)
         self.store = GatewayStore(str(self.root / "gateway.sqlite3"))
         self.clock_gate = admin_gateway.ClockGate(
-            "http://keycloak:8080/",
+            "https://clock.example.test/",
             str(self.root / "evidence.json"),
             max_age=120.0,
             skew_budget=2.0,
             transport=httpx.MockTransport(self._unreachable),
         )
-        write_evidence(self.clock_gate.evidence_path, ClockEvidence("http://keycloak:8080/", time.time(), 0.0))
+        write_evidence(self.clock_gate.evidence_path, ClockEvidence("https://clock.example.test/", time.time(), 0.0))
         delegate = DelegatedAdmin(self.config, transport=httpx.MockTransport(self._refuse), jwks=self)
         self.addAsyncCleanup(delegate.aclose)
         self.handler = self.build_handler(delegate)
@@ -318,25 +320,29 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
                 admin_gateway.CLOCK_EVIDENCE_ENV: str(self.root / "factory-evidence.json"),
             }
         )
-        (self.root / "factory-approval.pub").write_bytes(
-            self.approval_key.public_key().public_bytes(
-                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-            )
+        key = self.approval_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         )
+        (self.root / "factory-approval.pub").write_bytes(key)
+        database = self.root / "factory-gateway.sqlite3"
+        store = GatewayStore(str(database))
+        fingerprint = hashlib.sha256(key).hexdigest()
+        store.meta_set("key_fingerprint", fingerprint)
+        store.meta_set("gateway_config_revision", str(admin_gateway.GATEWAY_CONFIG_REVISION))
+        (self.root / admin_gateway.STORE_BINDING_FILE).write_text(store.store_id() + "\n")
         delegate = DelegatedAdmin(self.config, transport=httpx.MockTransport(self._refuse), jwks=self)
         self.addAsyncCleanup(delegate.aclose)
         handler = admin_gateway.write_handler_factory(delegate, env)
         self.addAsyncCleanup(handler.aclose)
         self.assertIsNotNone(handler)
-        store = GatewayStore(str(self.root / "factory-gateway.sqlite3"))
-        self.assertEqual(store.meta_get("gateway_config_revision"), str(admin_gateway.GATEWAY_CONFIG_REVISION))
+        self.assertTrue(handler.store_is_current())
         # Without a CA file the measurement uses the default trust store; with one
         # the factory wires the demo PKI into the clock transport.
         self.assertIsNone(handler.clock_gate.transport)
         ca_env = gateway_env(**{
             admin_gateway.APPROVAL_KEY_ENV: str(self.root / "factory-approval.pub"),
             admin_gateway.APPROVAL_AUDIENCE_ENV: RESOURCE,
-            admin_gateway.STATE_DB_ENV: str(self.root / "factory-ca-gateway.sqlite3"),
+            admin_gateway.STATE_DB_ENV: str(database),
             admin_gateway.CLOCK_EVIDENCE_ENV: str(self.root / "factory-ca-evidence.json"),
             admin_gateway.CLOCK_CA_ENV: certifi.where(),
         })
@@ -345,6 +351,15 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         ca_handler = admin_gateway.write_handler_factory(ca_delegate, ca_env)
         self.addAsyncCleanup(ca_handler.aclose)
         self.assertIsNotNone(ca_handler.clock_gate.transport)
+        database.unlink()
+        with self.assertRaises(StoreError):
+            admin_gateway.write_handler_factory(delegate, env)
+        self.assertFalse(database.exists(), "opening missing replay state must not create an empty replacement")
+        replacement = GatewayStore(str(database))
+        replacement.meta_set("key_fingerprint", fingerprint)
+        replacement.meta_set("gateway_config_revision", str(admin_gateway.GATEWAY_CONFIG_REVISION))
+        with self.assertRaisesRegex(StoreError, "does not match the installation"):
+            admin_gateway.write_handler_factory(delegate, env)
 
     async def get_key(self, kid):
         self.assertEqual(kid, "test-key")
@@ -357,6 +372,18 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         raise httpx.ConnectError("the time source is unreachable")
 
     def _upstream(self, request):
+        if request.method == "GET":
+            self.profile_reads.append(request)
+            return httpx.Response(200, json={
+                "id": LOCALE_FIXTURE_ID,
+                "username": "demo-locale-target",
+                "firstName": "Locale",
+                "lastName": "Fixture",
+                "email": "fixture@example.invalid",
+                "enabled": False,
+                "attributes": {"locale": ["en"], "test": ["one", "two"]},
+                "requiredActions": ["VERIFY_EMAIL"],
+            })
         self.upstream_calls.append(request)
         if self.upstream_error is not None:
             raise self.upstream_error
@@ -444,11 +471,20 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers[PROTOCOL_HEADER], str(GATEWAY_PROTOCOL_VERSION))
         self.assertTrue(headers[ATTEMPT_HEADER])
         self.assertEqual(json.loads(body), {"updated": True})
+        self.assertEqual(len(self.profile_reads), 1)
         self.assertEqual(len(self.upstream_calls), 1)
         request = self.upstream_calls[0]
         self.assertEqual(request.method, "PUT")
         self.assertEqual(str(request.url), f"http://keycloak:8080{ADMIN_BASE}/users/{LOCALE_FIXTURE_ID}")
-        self.assertEqual(json.loads(request.content), {"attributes": {"locale": ["de"]}})
+        self.assertEqual(self.profile_reads[0].url, request.url)
+        self.assertEqual(self.profile_reads[0].headers["authorization"], f"Bearer {bearer}")
+        self.assertEqual(json.loads(request.content), {
+            "username": "demo-locale-target",
+            "firstName": "Locale",
+            "lastName": "Fixture",
+            "email": "fixture@example.invalid",
+            "attributes": {"locale": ["de"], "test": ["one", "two"]},
+        })
         self.assertEqual(request.headers["authorization"], f"Bearer {bearer}")
         self.assertNotIn("x-operator-approval", request.headers)
         self.assertEqual([row[0] for row in self.used_rows()], ["jti-1"])
@@ -524,6 +560,8 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
             ("X-Approved-Locale", "de"),
             ("Content-Length", "16"),
         ]))
+        self.assertEqual(status, 400)
+        status, _, _ = await self.send(self.raw(body=b" \t\r\n"))
         self.assertEqual(status, 400)
         # Garbage on the wire denies rather than confuses.
         for garbage in (b"\r\n\r\n", b"not http at all\r\n\r\n", b"POST /__approved_locale_write HTTP/1.1\r\nX: \r\n\r\n"):
@@ -765,6 +803,8 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_upstream_redirects_are_not_followed(self):
         def redirect(request):
+            if request.method == "GET":
+                return self._upstream(request)
             self.upstream_calls.append(request)
             return httpx.Response(302, headers={"location": "http://evil.example/redirect"})
 
@@ -773,10 +813,39 @@ class ApprovedWriteHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 504)
         self.assertEqual(len(self.upstream_calls), 1)
 
+    async def test_unusable_fixture_profile_prevents_the_put(self):
+        def unusable(request):
+            self.upstream_calls.append(request)
+            return httpx.Response(200, json={"id": LOCALE_FIXTURE_ID, "attributes": {"other": "invalid"}})
+
+        self.handler = self.build_handler(self.handler.delegate, upstream=unusable)
+        status, _, _ = await self.send(self.raw())
+        self.assertEqual(status, 502)
+        self.assertEqual([request.method for request in self.upstream_calls], ["GET"])
+        self.assertEqual(self.store.unresolved(), [])
+
+    async def test_reconciliation_cannot_clear_an_inflight_dispatch(self):
+        async def upstream(request):
+            if request.method == "GET":
+                return self._upstream(request)
+            attempt = self.store.unresolved()[0]
+            operator_store = GatewayStore(self.store.path)
+            with self.assertRaisesRegex(StoreError, "in-flight dispatch"):
+                operator_store.reconcile(attempt.ref, outcome="rejected", reason="inspection")
+            return httpx.Response(500)
+
+        self.handler = self.build_handler(self.handler.delegate, upstream=upstream)
+        status, _, _ = await self.send(self.raw())
+        self.assertEqual(status, 504)
+        attempt = self.store.unresolved()[0]
+        self.store.reconcile(attempt.ref, outcome="rejected", reason="inspection")
+        self.assertEqual(self.store.unresolved(), [])
+        self.assertEqual([row[0] for row in self.used_rows()], ["jti-1"])
+
     # -- clock evidence ------------------------------------------------------------
     async def test_clock_evidence_gates_writes(self):
-        stale = ClockEvidence("http://keycloak:8080/", time.time() - 300, 0.0)
-        skewed = ClockEvidence("http://keycloak:8080/", time.time(), 5.0)
+        stale = ClockEvidence("https://clock.example.test/", time.time() - 300, 0.0)
+        skewed = ClockEvidence("https://clock.example.test/", time.time(), 5.0)
         for label, evidence in (("stale", stale), ("skewed", skewed)):
             with self.subTest(label=label):
                 write_evidence(self.clock_gate.evidence_path, evidence)
@@ -993,6 +1062,21 @@ class CheckerTopologyTests(unittest.TestCase):
             legacy.commit()
             legacy.close()
             environment = {"DEMO_PROFILE": "delegated", "DEMO_PORT": "49443"}
+            with mock.patch.object(migrate, "ROOT", root), mock.patch.dict(os.environ, environment), \
+                    mock.patch.object(migrate, "_stage_config", side_effect=OSError("injected failure")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(migrate.main(["--stage", "migrate"]), 0)
+            self.assertEqual(revision.read_text().strip(), "3")
+            store_path = root / "gateway-state" / "gateway.sqlite3"
+            with sqlite3.connect(store_path) as database:
+                original_expiry = database.execute("SELECT expires FROM used WHERE jti='legacy-jti'").fetchone()[0]
+                database.execute("UPDATE used SET expires=expires+1 WHERE jti='legacy-jti'")
+            with mock.patch.object(migrate, "ROOT", root), mock.patch.dict(os.environ, environment), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(migrate.main(["--stage", "migrate"]), 0)
+            self.assertEqual(revision.read_text().strip(), "3")
+            with sqlite3.connect(store_path) as database:
+                database.execute("UPDATE used SET expires=? WHERE jti='legacy-jti'", (original_expiry,))
             with mock.patch.object(migrate, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
                     mock.patch.object(bootstrap.os, "fchown"), mock.patch.dict(os.environ, environment), \
                     contextlib.redirect_stdout(io.StringIO()) as first:
@@ -1065,13 +1149,12 @@ class CheckerTopologyTests(unittest.TestCase):
             (root / "approval-state" / "decisions.jsonl").write_text('{"decision": "allow"}\n')
             with mock.patch.object(migrate, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
                 self.assertNotEqual(migrate.main(["--stage", "migrate"]), 0)
-            # With only the bootstrap seed marker, the install is provably fresh.
+            # A bootstrap seed marker alone does not prove an unused installation.
             (root / "approval-state" / "decisions.jsonl").unlink()
             (root / "approval-state" / ".initialized").write_bytes(b"")
             with mock.patch.object(migrate, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
-                    mock.patch.object(bootstrap.os, "fchown"), contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(migrate.main(["--stage", "migrate"]), 0)
-                self.assertIn("fresh unused installation", output.getvalue())
+                    mock.patch.object(bootstrap.os, "fchown"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(migrate.main(["--stage", "migrate"]), 0)
 
     def test_bootstrap_fences_a_legacy_revision_instead_of_migrating_it(self):
         # A restart must never cross the approval boundary: the install keeps
@@ -1158,13 +1241,15 @@ class CheckerTopologyTests(unittest.TestCase):
             )
             (root / "edge" / "nginx.conf").write_text("listen 127.0.0.1:8803 ssl; # revision 1\n")
             (root / "state" / "origin").write_text(f"{base}\ndelegated\n")
-            (root / "state" / "edge-config-revision").write_text("1\n")
+            (root / "state" / "edge-config-revision").write_text("3\n")
+            with sqlite3.connect(root / "approval-state" / "used.sqlite3") as legacy:
+                legacy.execute("CREATE TABLE used (jti TEXT PRIMARY KEY, expires REAL NOT NULL)")
             environment = {"DEMO_PROFILE": "delegated", "DEMO_PORT": "8803"}
             with mock.patch.object(migrate, "ROOT", root), mock.patch.object(bootstrap.os, "chown"), \
                     mock.patch.object(bootstrap.os, "fchown"), mock.patch.dict(os.environ, environment), \
                     contextlib.redirect_stdout(io.StringIO()) as migrated:
                 self.assertEqual(migrate.main(["--stage", "migrate"]), 0)
-            self.assertIn("revision 1 to", migrated.getvalue())
+            self.assertIn("revision 3 to", migrated.getvalue())
             edge = (root / "edge" / "nginx.conf").read_text()
             self.assertIn("listen 8803 ssl;", edge)
             self.assertIn(f"set $mcp_backend {bootstrap.RELAY_SERVICE_NAME}:{bootstrap.RELAY_REVERSE_PORT_ALT};", edge)
@@ -1251,8 +1336,8 @@ class CheckerTopologyTests(unittest.TestCase):
         self.assertNotIn("KC_MCP_APPROVAL_REPLAY_DB", block)
         # The clock is measured against the edge's nginx listener (it answers with
         # a Date header; the Keycloak build behind it does not), over the demo PKI.
-        self.assertIn("KC_MCP_CLOCK_SOURCE_URL: https://localhost:8801/", block)
-        self.assertIn("KC_MCP_CLOCK_CA_FILE: /trust/edge-ca.pem", block)
+        self.assertIn("KC_MCP_CLOCK_SOURCE_URL: ${KC_MCP_CLOCK_SOURCE_URL:-https://www.google.com/generate_204}", block)
+        self.assertNotIn("KC_MCP_CLOCK_CA_FILE: /trust/edge-ca.pem", block)
 
     def test_the_edge_mounts_the_write_socket_read_only_and_the_mcp_has_no_replay_db(self):
         compose = (LAB / "deploy/docker/compose.delegated.yaml").read_text()

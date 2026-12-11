@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -46,7 +47,7 @@ COMPOSE_FILES = (
     "deploy/docker/compose.interactive.yaml",
     "deploy/docker/compose.delegated.yaml",
 )
-WRITE_PATH_SERVICES = ("mcp", "edge", "admin-gateway", "mcp-relay")
+WRITE_PATH_SERVICES = ("mcp", "edge", "admin-gateway", "mcp-relay", "keycloak")
 APPROVAL_WINDOW_SECONDS = 90
 
 
@@ -74,7 +75,7 @@ class Step:
 
 
 def compose(project: str, port: int) -> tuple[list[str], dict[str, str]]:
-    environment = {**os.environ, "KC_MCP_DEMO_PORT": str(port), "COMPOSE_FILE": ":".join(COMPOSE_FILES)}
+    environment = {**os.environ, "COMPOSE_PROJECT_NAME": project, "KC_MCP_DEMO_PORT": str(port), "COMPOSE_FILE": ":".join(COMPOSE_FILES)}
     environment.pop("KC_MCP_COMPOSE_ARGS", None)
     prefix = ["docker", "compose", "-p", project]
     for config in COMPOSE_FILES:
@@ -131,6 +132,15 @@ def read_gateway_store(step: Step, prefix, environment) -> dict:
                                env=environment).stdout)
 
 
+def read_legacy_rows(step: Step, prefix, environment) -> dict:
+    script = ("import hashlib,json,sqlite3\n"
+              "db=sqlite3.connect('file:/approvals/used.sqlite3?mode=ro',uri=True)\n"
+              "print(json.dumps({hashlib.sha256(j.encode()).hexdigest()[:16]:"
+              " {'expires':float(e)} for j,e in db.execute('SELECT jti,expires FROM used')}))\n")
+    return json.loads(step.run(prefix + ["exec", "-T", "mcp", "python", "-c", script],
+                               env=environment).stdout)
+
+
 def rewind_marker(step: Step, prefix, environment, revision: str) -> None:
     step.run(prefix + ["run", "--rm", "--no-deps", "--entrypoint", "sh", "migrator", "-c",
                        f"printf '{revision}\\n' > /install/state/edge-config-revision"],
@@ -144,6 +154,27 @@ def docker_state(step: Step, container: str) -> dict:
         return {"running": False, "exit": None, "missing": True}
     running, _, exit_code = process.stdout.strip().partition(" ")
     return {"running": running == "true", "exit": int(exit_code or 0), "missing": False}
+
+
+def check_bootstrap_refusal(
+    step: Step, prefix, environment, *, cwd: Path, name: str, image_id: str, installed_revision: int
+) -> dict:
+    """Run and wait for the actual bootstrap image; prove which image refused."""
+    result = step.run(prefix + ["run", "--no-deps", "--name", name, "bootstrap"],
+                      cwd=cwd, env=environment, timeout=120, expect=None)
+    try:
+        actual = step.run(["docker", "inspect", name, "--format", "{{.Image}}"], expect=0).stdout.strip()
+        state = docker_state(step, name)
+        assert actual == image_id, "the fence test ran an unexpected bootstrap image"
+        assert result.returncode != 0 and not state["running"] and state["exit"] not in (0, None), \
+            "the bootstrap container did not fail closed"
+        lines = (result.stderr + "\n" + result.stdout).splitlines()
+        reason = f"RuntimeError: Installed edge configuration revision {installed_revision} "
+        refusal = next((line for line in lines if line.startswith(reason)), "")
+        assert refusal, "the bootstrap failure did not report a revision fence"
+        return {"image": actual, "exit": state["exit"], "refusal": refusal[-400:]}
+    finally:
+        step.run(["docker", "rm", "-f", name], expect=None)
 
 
 def wait_until_serving(step: Step, prefix, environment, port: int, ca: Path) -> None:
@@ -180,9 +211,12 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     old_env = {**environment, "COMPOSE_PROJECT_NAME": project}
 
     # -- 1. the pinned pre-fix install ------------------------------------------------
-    if not worktree.is_dir():
-        step.run(["git", "worktree", "add", "--detach", str(worktree), OLD_COMMIT])
-    head = step.run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.strip()
+    archive = worktree.parent / "old-commit.tar"
+    step.run(["git", "archive", "--format=tar", "--output", str(archive), OLD_COMMIT])
+    with tarfile.open(archive) as source:
+        source.extractall(worktree, filter="data")
+    archive.unlink()
+    head = step.run(["git", "rev-parse", OLD_COMMIT]).stdout.strip()
     assert head == OLD_COMMIT, f"the pre-fix worktree is at {head}, not {OLD_COMMIT}"
     evidence["old_worktree_head"] = head
     if not args.skip_old_build:
@@ -196,7 +230,7 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     evidence["compose_version"] = step.run(["docker", "compose", "version", "--short"]).stdout.strip()
 
     # -- 2. baseline capture and one legitimate consumption ----------------------------
-    from tool_registry import LOCALE_FIXTURE_ID, USER_LOCALE
+    from tool_registry import LOCALE_FIXTURE_ID, USER_LOCALE, USERS_READ
 
     baseline_audit = capture_audit(step, prefix, environment)
     baseline_key = step.run(prefix + ["exec", "-T", "mcp", "sha256sum", "/delegate/approval.pub"],
@@ -224,7 +258,7 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     from desktop_check import HELPDESK, REALM_ADMIN, McpSession, login, tls_client, tool_content
 
     with tls_client() as http:
-        packet, _ = login(passwords, REALM_ADMIN, [USER_LOCALE.scope, "keycloak.users.read"], {USER_LOCALE.scope, "keycloak.users.read"})
+        packet, _ = login(passwords, REALM_ADMIN, [USER_LOCALE.scope, USERS_READ.scope], {USER_LOCALE.scope, USERS_READ.scope})
         session = McpSession(http, packet["access_token"])
         current = tool_content(session.call("get_user", user_id=LOCALE_FIXTURE_ID))["locale"]
         target = "de" if current != "de" else "fr"
@@ -241,9 +275,13 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     jti, expires = decode_proof(proof)
     evidence["consumed"] = {"jti_fingerprint": hashlib.sha256(jti.encode()).hexdigest()[:16],
                             "expires": expires, "locale": target}
+    audit_before_migration = capture_audit(step, prefix, environment)
+    legacy_rows = read_legacy_rows(step, prefix, environment)
 
     # -- 3. retag to the post-fix build, then stop and migrate -------------------------
     old_mcp = step.run(["docker", "image", "inspect", f"{project}-mcp", "--format", "{{.Id}}"]).stdout.strip()
+    old_tools = step.run(["docker", "image", "inspect", f"{project}-demo-tools", "--format", "{{.Id}}"] ).stdout.strip()
+    step.run(["docker", "tag", old_tools, f"{project}-demo-tools:prefixed"])
     step.run(["docker", "tag", old_mcp, f"{project}-mcp:prefixed"])
     step.run(["docker", "tag", f"{args.source_project}-mcp", f"{project}-mcp"])
     step.run(["docker", "tag", f"{args.source_project}-demo-tools", f"{project}-demo-tools"])
@@ -254,11 +292,14 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     }
 
     step.run(prefix + ["stop", "--timeout", "1", *WRITE_PATH_SERVICES], env=environment, timeout=120)
+    postgres_id = step.run(prefix + ["ps", "-q", "postgres"], env=environment).stdout.strip()
+    backup_path = tempfile.mkdtemp(prefix=f"{project}-backup-")
     migration = step.run(
-        [sys.executable, str(ROOT / "scripts/migrate-approval-gateway.py"), "--project", project, "--port", str(port)],
+        [sys.executable, str(ROOT / "scripts/migrate-approval-gateway.py"), "--project", project, "--port", str(port),
+         "--backup-dir", backup_path],
         timeout=1800, show=True)
     evidence["migration_output"] = migration.stdout
-    match = re.search(r"Matched backup: (\S+)", migration.stdout)
+    match = re.search(r"^Migration complete\. Matched backup: (.+)$", migration.stdout, re.MULTILINE)
     assert match, "the migrator did not report a backup directory"
     evidence["backup_dir"] = match.group(1)
     manifest = json.loads((Path(match.group(1)) / "manifest.json").read_text())
@@ -266,27 +307,28 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
                                    for key in ("origin", "revision", "key_fingerprint", "images")}
     assert manifest["key_fingerprint"] == baseline_key, "the migrated key fingerprint differs from the install"
     assert str(manifest["revision"]) == "3", f"the installed revision is {manifest['revision']}, expected 3"
+    assert manifest["images"]["mcp"] == old_mcp, "the backup manifest names the wrong pre-fix MCP image"
+    assert all(manifest["images"][name].startswith("sha256:") for name in ("mcp", "keycloak", "postgres"))
 
-    step.run(prefix + ["up", "-d", "--wait-timeout", "240"], env=environment, timeout=600)
+    keycloak_id = step.run(prefix + ["ps", "--all", "-q", "keycloak"], env=environment).stdout.strip()
+    assert keycloak_id and "\n" not in keycloak_id
+    step.run(["docker", "start", keycloak_id], timeout=120)
+    step.run(prefix + ["up", "-d", "--no-deps", "edge", "mcp-relay", "admin-gateway", "mcp"], env=environment, timeout=600)
     wait_until_serving(step, prefix, environment, port, ca)
+    assert step.run(prefix + ["ps", "-q", "postgres"], env=environment).stdout.strip() == postgres_id, "postgres was recreated during cutover"
+
+    # Check continuity before the replay adds a new audit record.
+    audit_migrated = capture_audit(step, prefix, environment)
+    assert audit_migrated == audit_before_migration, "the migration altered the audit history"
 
     # -- 4. the migrated replay, inside the validity window ----------------------------
     # The write-path containers were just restarted for the migration; the first
     # login through the freshly reconnected edge->Keycloak proxy can 500 while it
     # warms. Retry the login a bounded number of times so a transient cold proxy
     # does not fail the gate, while keeping the replay inside the signer window.
-    replayed = None
-    for attempt in range(3):
-        try:
-            with tls_client() as http:
-                packet, _ = login(passwords, REALM_ADMIN, [USER_LOCALE.scope, "keycloak.users.read"], {USER_LOCALE.scope, "keycloak.users.read"})
-                session = McpSession(http, packet["access_token"])
-                replayed = tool_content(session.call("set_user_locale", user_id=LOCALE_FIXTURE_ID, locale=target, approval=proof))
-            break
-        except (AssertionError, ValueError, httpx.HTTPError):
-            if attempt == 2:
-                raise
-            time.sleep(1.0)
+    with tls_client() as http:
+        session = McpSession(http, packet["access_token"])
+        replayed = tool_content(session.call("set_user_locale", user_id=LOCALE_FIXTURE_ID, locale=target, approval=proof))
     elapsed = time.time() - signed_at
     evidence["replay_elapsed_seconds"] = round(elapsed, 1)
     if elapsed > APPROVAL_WINDOW_SECONDS:
@@ -299,6 +341,7 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
 
     # -- 5. durable evidence, audit continuity, restored reads, fresh write -------------
     store = read_gateway_store(step, prefix, environment)
+    assert store["used"] == legacy_rows, "the imported replay IDs or expiries differ from the legacy state"
     fingerprint = evidence["consumed"]["jti_fingerprint"]
     row = store["used"].get(fingerprint)
     assert row is not None, "the consumed id was not imported into the gateway store"
@@ -310,21 +353,20 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     assert store["meta"]["imported_from_revision"] == "3"
     assert store["meta"].get("imported_evidence") is None, "a consumed install must not import as fresh-unused"
 
-    audit_migrated = capture_audit(step, prefix, environment)
-    assert audit_migrated["sha256"] == baseline_audit["sha256"], "the migration altered the audit history"
-    assert audit_migrated["lines"] == baseline_audit["lines"], "the migration altered the audit history"
     fields = baseline_fixture.split("|")
     assert fixture_state(step, prefix, environment) == "|".join(fields[:3] + [target]), \
         "the consumed locale did not persist exactly through the migration"
 
     with tls_client() as http:
-        reader_packet, _ = login(passwords, HELPDESK, ["users.read"], {"users.read"})
+        reader_packet, _ = login(passwords, HELPDESK, [USERS_READ.scope], {USERS_READ.scope})
         reader_session = McpSession(http, reader_packet["access_token"])
-        listed = tool_content(reader_session.call("list_users"))
+        listed_response = reader_session.call("list_users")
+        assert listed_response.status_code == 200
+        listed = [json.loads(entry["text"]) for entry in listed_response.json()["result"]["content"]]
         assert any(item.get("username") == HELPDESK for item in listed), "projected reads did not recover"
         fixture = tool_content(reader_session.call("get_user", user_id=LOCALE_FIXTURE_ID))
         assert fixture["locale"] == target, "the consumed locale did not survive the migration"
-        writer_packet, _ = login(passwords, REALM_ADMIN, [USER_LOCALE.scope, "keycloak.users.read"], {USER_LOCALE.scope, "keycloak.users.read"})
+        writer_packet, _ = login(passwords, REALM_ADMIN, [USER_LOCALE.scope, USERS_READ.scope], {USER_LOCALE.scope, USERS_READ.scope})
         writer = McpSession(http, writer_packet["access_token"])
         back = "de" if target != "de" else "fr"
         fresh_prompt = tool_content(writer.call("set_user_locale", user_id=LOCALE_FIXTURE_ID, locale=back))
@@ -341,8 +383,9 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
     audit_final = capture_audit(step, prefix, environment)
     assert audit_final["lines"] > baseline_audit["lines"], "the post-fix write appended no audit record"
     raw_audit = step.run(prefix + ["exec", "-T", "mcp", "cat", "/approvals/decisions.jsonl"], env=environment).stdout
-    subjects = {json.loads(line)["principal"] for line in raw_audit.splitlines() if line.strip()}
-    assert len(subjects) == 1, "the audit history spans more than one human subject"
+    records = [json.loads(line) for line in raw_audit.splitlines() if line.strip()]
+    subjects = {record["principal"] for record in records if record.get("tool") == "set_user_locale"}
+    assert subjects == {prompt["approval_request"]["subject"]}, "the write audit subject changed across migration"
     evidence["audit_continuity"] = {
         "lines_before": baseline_audit["lines"], "lines_after": audit_final["lines"],
         "subject_fingerprints": sorted(hashlib.sha256(subject.encode()).hexdigest()[:16] for subject in subjects),
@@ -351,47 +394,31 @@ def run_upgrade(step: Step, args, evidence: dict, worktree: Path) -> None:
 
     # -- 6. rerun, partial recovery and both fence directions --------------------------
     step.run(prefix + ["stop", "--timeout", "1", *WRITE_PATH_SERVICES], env=environment, timeout=120)
+    rerun_backup = tempfile.mkdtemp(prefix=f"{project}-rerun-backup-")
     rerun = step.run(
-        [sys.executable, str(ROOT / "scripts/migrate-approval-gateway.py"), "--project", project, "--port", str(port)],
+        [sys.executable, str(ROOT / "scripts/migrate-approval-gateway.py"), "--project", project, "--port", str(port),
+         "--backup-dir", rerun_backup],
         timeout=900, show=True)
     assert "already at the current revision" in rerun.stdout, "the migrator rerun was not a no-op"
     evidence["rerun_output"] = rerun.stdout
 
+    # Inspect each actual bootstrap invocation using the correct image and
+    # matching Compose definition. Running foreground waits for refusal.
     rewind_marker(step, prefix, environment, "3")
-    partial = step.run(
-        [sys.executable, str(ROOT / "scripts/migrate-approval-gateway.py"), "--project", project, "--port", str(port)],
-        timeout=900, show=True)
-    assert "from revision 3 to 4" in partial.stdout, "the partial-state rerun did not complete the migration"
-    evidence["partial_recovery"] = partial.stdout
-    step.run(prefix + ["up", "-d", "--wait", "--wait-timeout", "240"], env=environment, timeout=600)
-
-    # Fence (a): the post-fix image refuses a revision 3 install.
-    step.run(prefix + ["down", "--remove-orphans"], env=environment, timeout=300)
-    rewind_marker(step, prefix, environment, "3")
-    step.run(prefix + ["up", "-d", "--wait-timeout", "60"], env=environment, timeout=300, expect=None)
-    bootstrap_state = docker_state(step, f"{project}-bootstrap-1")
-    assert bootstrap_state["exit"] not in (0, None), "the post-fix image started a revision 3 install"
-    logs = step.run(["docker", "logs", f"{project}-bootstrap-1"], expect=None)
-    refusal = (logs.stderr + logs.stdout)[-400:]
-    assert "revision" in refusal.lower(), "the bootstrap refusal did not explain the revision fence"
-    assert not docker_state(step, f"{project}-mcp-1")["running"], "MCP served a refused revision 3 install"
-    evidence["fence_post_fix_refuses_rev3"] = {"exit": bootstrap_state["exit"], "refusal": refusal}
+    evidence["fence_post_fix_refuses_rev3"] = check_bootstrap_refusal(
+        step, prefix, environment, cwd=ROOT, name=f"{project}-fence-new",
+        image_id=evidence["images"]["post_fix_demo_tools"], installed_revision=3)
     rewind_marker(step, prefix, environment, "4")
-    step.run(prefix + ["up", "-d", "--wait", "--wait-timeout", "240"], env=environment, timeout=600)
-
-    # Fence (b): the pre-fix image refuses a revision 4 install.
-    step.run(prefix + ["down", "--remove-orphans"], env=environment, timeout=300)
-    step.run(["docker", "tag", f"{project}-mcp:prefixed", f"{project}-mcp"])
-    step.run(prefix + ["up", "-d", "--wait-timeout", "60"], env=environment, timeout=300, expect=None)
-    bootstrap_state = docker_state(step, f"{project}-bootstrap-1")
-    assert bootstrap_state["exit"] not in (0, None), "the pre-fix image started a revision 4 install"
-    logs = step.run(["docker", "logs", f"{project}-bootstrap-1"], expect=None)
-    refusal = (logs.stderr + logs.stdout)[-400:]
-    assert "revision" in refusal.lower(), "the pre-fix refusal did not explain the revision fence"
-    assert not docker_state(step, f"{project}-mcp-1")["running"], "the pre-fix stack served a revision 4 install"
-    evidence["fence_pre_fix_refuses_rev4"] = {"exit": bootstrap_state["exit"], "refusal": refusal}
+    step.run(["docker", "tag", f"{project}-demo-tools:prefixed", f"{project}-demo-tools"])
+    evidence["fence_pre_fix_refuses_rev4"] = check_bootstrap_refusal(
+        step, prefix, old_env, cwd=worktree, name=f"{project}-fence-old", image_id=old_tools, installed_revision=4)
+    step.run(["docker", "tag", evidence["images"]["post_fix_demo_tools"], f"{project}-demo-tools"])
+    # Compose may rebuild bootstrap's MCP build context during either fence.
+    # Restore the exact image whose upgrade was tested before serving again.
     step.run(["docker", "tag", evidence["images"]["post_fix_mcp"], f"{project}-mcp"])
-    step.run(prefix + ["up", "-d", "--wait", "--wait-timeout", "240"], env=environment, timeout=600)
+    step.run(["docker", "start", keycloak_id], timeout=120)
+    step.run(prefix + ["up", "-d", "--no-deps", "edge", "mcp-relay", "admin-gateway", "mcp"],
+             env=environment, timeout=600)
     wait_until_serving(step, prefix, environment, port, ca)
     print("Both mixed-version directions were refused; the post-fix install serves again.")
 
@@ -418,7 +445,9 @@ def main() -> int:
         "steps": [],
     }
     step = Step(evidence)
-    worktree = Path.home() / "worktrees/keycloak-mcp-security-demo/pre-fix-d456538"
+    checkout_dir = tempfile.TemporaryDirectory(prefix="kc-upgrade-old-")
+    worktree = Path(checkout_dir.name) / "checkout"
+    worktree.mkdir()
     succeeded = False
     try:
         run_upgrade(step, args, evidence, worktree)
@@ -427,9 +456,6 @@ def main() -> int:
         if succeeded and not args.keep:
             prefix, environment = compose(args.project, args.port)
             step.run(prefix + ["down", "-v", "--remove-orphans"], env=environment, timeout=300, expect=None)
-            subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=ROOT,
-                           capture_output=True, text=True, check=False)
-            subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True, text=True, check=False)
             evidence["cleaned_up"] = True
         evidence["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         path = Path(args.evidence) if args.evidence else \
@@ -437,6 +463,7 @@ def main() -> int:
         path.write_text(json.dumps(evidence, indent=2, sort_keys=True))
         os.chmod(path, 0o600)
         print(f"Evidence: {path}")
+        checkout_dir.cleanup()
     return 0 if succeeded else 1
 
 

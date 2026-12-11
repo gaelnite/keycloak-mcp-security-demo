@@ -18,6 +18,7 @@ if HAVE_MCP:
     from auth import KeycloakAuthConfig, TokenClaims
     from delegation import (
         ACCESS_TOKEN_TYPE,
+        ADMIN_READY_PATH,
         ADMIN_WRITE_PATH,
         GATEWAY_PROTOCOL_VERSION,
         PROTOCOL_HEADER,
@@ -80,9 +81,13 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.aclose)
         return client
 
-    def write_provider(self, exchanged, *, write_response):
+    def write_provider(self, exchanged, *, write_response, readiness_version=GATEWAY_PROTOCOL_VERSION):
         def upstream(request):
             self.calls.append(request)
+            if request.url.path == ADMIN_READY_PATH:
+                return httpx.Response(200, json={
+                    "protocol": readiness_version, "clock": True, "store": True, "socket": True,
+                })
             if request.url.path.endswith("/token"):
                 return httpx.Response(200, json={
                     "access_token": exchanged, "token_type": "Bearer", "issued_token_type": ACCESS_TOKEN_TYPE,
@@ -114,7 +119,9 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
             )
         self.assertEqual(result, {"updated": True, "user_id": LOCALE_FIXTURE_ID, "locale": "de"})
-        exchange, write = self.calls
+        readiness, exchange, write = self.calls
+        self.assertEqual(str(readiness.url), "https://localhost:8801" + ADMIN_READY_PATH)
+        self.assertNotIn("authorization", readiness.headers)
         self.assertEqual(write.method, "POST")
         self.assertEqual(str(write.url), "https://localhost:8801/__approved_locale_write")
         self.assertEqual(write.content, b"")
@@ -141,6 +148,18 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                     TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
                 )
         self.assertIn("outcome is unknown", str(raised.exception))
+
+    async def test_incompatible_gateway_prevents_exchange_and_dispatch(self):
+        caller, bearer = self.write_setup(None)
+        provider = self.write_provider(
+            bearer, readiness_version=1, write_response=lambda request: httpx.Response(599),
+        )
+        with patch("delegation.fetch_svid") as fetched, self.assertRaisesRegex(DelegationError, "compatible write protocol"):
+            await provider.dispatch(
+                TOOLS_BY_NAME["set_user_locale"], caller, INBOUND, approval="proof-token", user_id=LOCALE_FIXTURE_ID, locale="de"
+            )
+        fetched.assert_not_called()
+        self.assertEqual([request.url.path for request in self.calls], [ADMIN_READY_PATH])
 
     async def test_gateway_denials_map_to_fixed_operator_messages(self):
         caller, bearer = self.write_setup(None)
@@ -183,7 +202,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("outcome is unknown", str(raised.exception))
         # Exactly one envelope was sent: no layer resubmits automatically.
         self.assertEqual([request.url.path for request in self.calls],
-                         ["/realms/lab/protocol/openid-connect/token", "/__approved_locale_write"])
+                         [ADMIN_READY_PATH, "/realms/lab/protocol/openid-connect/token", ADMIN_WRITE_PATH])
 
     async def test_unreachable_gateway_is_definitive_not_unknown(self):
         caller, bearer = self.write_setup(None)

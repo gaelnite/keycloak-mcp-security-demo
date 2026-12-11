@@ -46,6 +46,7 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
@@ -54,11 +55,12 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
 
-from approval import ApprovalError, ApprovalVerifier
+from approval import ApprovalError, ApprovalVerifier, VerifiedApproval
 from auth import KeycloakAuthConfig, TokenError, bearer_from_header
 from clock_evidence import (
     DEFAULT_MAX_AGE_SECONDS,
     DEFAULT_SKEW_BUDGET_SECONDS,
+    DEFAULT_SOURCE_URL,
     ClockEvidenceError,
     load_evidence,
     measure,
@@ -67,6 +69,7 @@ from clock_evidence import (
 from delegation import (
     ADMIN_CHECK_PATH,
     ADMIN_CHECK_PORT,
+    ADMIN_READY_PATH,
     ADMIN_WRITE_PATH,
     ATTEMPT_HEADER,
     GATEWAY_PROTOCOL_VERSION,
@@ -81,6 +84,7 @@ from gateway_store import (
     REPLAYED,
     RESERVE,
     SCHEMA_VERSION,
+    STORE_BINDING_FILE,
     UNRESOLVED,
     GatewayStore,
     StoreError,
@@ -90,7 +94,6 @@ from tool_registry import LOCALE_FIXTURE_ID, LOCALES, TOOLS_BY_NAME, USER_LOCALE
 ALLOW = 204
 DENY = 403
 PORT_ENV = "KC_MCP_ADMIN_CHECK_PORT"
-READINESS_PATH = "/__gateway_readiness"
 # The gateway's own configuration lineage: the revision of the rendered edge
 # configuration this build serves. Recorded in the store at creation and
 # re-checked on every start so a store from another lineage is never adopted.
@@ -117,7 +120,6 @@ MAX_REQUEST_LINE = 256
 MAX_HEADER_BLOCK = 8192
 MAX_HEADERS = 24
 MAX_HEADER_VALUE = 2048
-MAX_BODY_BYTES = 4096
 MAX_UPSTREAM_RESPONSE = 65536
 PROOF_HEADER = "x-operator-approval"
 LOCALE_HEADER = "x-approved-locale"
@@ -210,10 +212,10 @@ def _parse_headers(lines: list[bytes]) -> dict[str, str]:
 
 async def _read_request(reader: asyncio.StreamReader) -> ParsedRequest:
     try:
-        block = await reader.readuntil(b"\r\n\r\n")
+        block = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
     except asyncio.LimitOverrunError as exc:
         raise RequestViolation("oversized_request") from exc
-    except (asyncio.IncompleteReadError, ConnectionResetError, OSError) as exc:
+    except (asyncio.IncompleteReadError, TimeoutError, OSError) as exc:
         raise RequestViolation("malformed_request") from exc
     if len(block) > MAX_HEADER_BLOCK:
         raise RequestViolation("oversized_request")
@@ -252,7 +254,8 @@ class ClockGate:
 
     def is_valid(self) -> bool:
         try:
-            load_evidence(self.evidence_path, clock=self.clock, max_age=self.max_age, skew_budget=self.skew_budget)
+            load_evidence(self.evidence_path, clock=self.clock, max_age=self.max_age, skew_budget=self.skew_budget,
+                          expected_source=self.source_url)
             return True
         except (ClockEvidenceError, OSError):
             return False
@@ -262,7 +265,7 @@ class ClockGate:
             load_evidence(
                 self.evidence_path, clock=self.clock,
                 max_age=max(0.0, self.max_age - self.REFRESH_MARGIN_SECONDS),
-                skew_budget=self.skew_budget,
+                skew_budget=self.skew_budget, expected_source=self.source_url,
             )
             self.last_error = ""
             return True
@@ -294,10 +297,12 @@ class ApprovedWriteHandler:
         fault: str = "",
         clock=time.time,
         upstream_transport=None,
+        store_binding: tuple[str, str, int] | None = None,
     ) -> None:
         self.delegate = delegate
         self.verifier = verifier
         self.store = store
+        self.store_binding = store_binding
         self.clock_gate = clock_gate
         self.upstream_origin = upstream_origin
         self.fault = fault
@@ -306,6 +311,11 @@ class ApprovedWriteHandler:
             trust_env=False, follow_redirects=False, transport=upstream_transport,
             timeout=httpx.Timeout(8.0, connect=3.0),
         )
+
+    def store_is_current(self) -> bool:
+        if self.store_binding is None:
+            return bool(self.store.store_id())
+        return self.store.matches_installation(*self.store_binding)
 
     async def aclose(self) -> None:
         await self._upstream.aclose()
@@ -353,18 +363,8 @@ class ApprovedWriteHandler:
         content_length = headers.get("content-length", "0")
         if not content_length.isascii() or not content_length.isdecimal():
             raise RequestViolation("malformed_request")
-        if int(content_length) > 0:
-            # Never silently discard a body and then accept the request: read the
-            # declared body (bounded, deadline-bounded) and refuse it. A client
-            # that stalls mid-body gets a denial, never a held connection.
-            try:
-                body = await asyncio.wait_for(
-                    reader.readexactly(min(int(content_length), MAX_BODY_BYTES + 1)), timeout=5.0
-                )
-            except (TimeoutError, asyncio.IncompleteReadError, ConnectionResetError, OSError) as exc:
-                raise RequestViolation("malformed_request") from exc
-            if len(body) > MAX_BODY_BYTES or body.strip():
-                raise RequestViolation("nonempty_body")
+        if content_length != "0":
+            raise RequestViolation("nonempty_body")
 
         token = await self._verified_bearer(headers["authorization"])
         identity = await self._verify_capability(token)
@@ -396,6 +396,17 @@ class ApprovedWriteHandler:
         except ApprovalError:
             return 403, "approval_rejected", ""
 
+        try:
+            with self.store.dispatch_lock():
+                if not self.store_is_current():
+                    return 503, "store_unavailable", ""
+                return await self._dispatch_approved(token, actor, locale, approval)
+        except StoreError:
+            return 503, "store_unavailable", ""
+
+    async def _dispatch_approved(
+        self, token: str, actor: str, locale: str, approval: VerifiedApproval
+    ) -> tuple[int, str, str]:
         try:
             reservation = self.store.reserve(
                 jti=approval.jti,
@@ -457,22 +468,44 @@ class ApprovedWriteHandler:
             raise RequestViolation("bearer_rejected", status=403) from exc
 
     async def _upstream_write(self, token: str, locale: str) -> int:
-        """The fixed-destination PUT; the method, origin, path and body are built here and nowhere else."""
+        """Preserve the current fixture profile and submit one fixed-destination PUT."""
         url = self.upstream_origin + self.delegate.config.admin_path + f"/users/{LOCALE_FIXTURE_ID}"
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         try:
-            async with self._upstream.stream(
-                "PUT",
-                url,
-                json={"attributes": {"locale": [locale]}},
-                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-            ) as response:
+            async with asyncio.timeout(5), self._upstream.stream("GET", url, headers=headers) as response:
+                if response.status_code != 200:
+                    return 412
+                document = bytearray()
+                async for chunk in response.aiter_bytes():
+                    document.extend(chunk)
+                    if len(document) > MAX_UPSTREAM_RESPONSE:
+                        return 412
+                profile = json.loads(document)
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            return 412  # no PUT has been sent
+        if not isinstance(profile, dict) or profile.get("id") != LOCALE_FIXTURE_ID:
+            return 412
+        attributes = profile.get("attributes", {})
+        if not isinstance(attributes, dict) or any(
+            not isinstance(values, list) or any(not isinstance(value, str) for value in values)
+            for values in attributes.values()
+        ):
+            return 412
+        # Keycloak replaces omitted writable profile attributes when the request
+        # includes an attribute map. The read and write use the same fixed user.
+        body = {field: profile[field] for field in ("username", "firstName", "lastName", "email") if field in profile}
+        if any(not isinstance(value, str) for value in body.values()):
+            return 412
+        body["attributes"] = {**attributes, "locale": [locale]}
+        try:
+            async with asyncio.timeout(8), self._upstream.stream("PUT", url, json=body, headers=headers) as response:
                 size = 0
                 async for chunk in response.aiter_bytes():
                     size += len(chunk)
                     if size > MAX_UPSTREAM_RESPONSE:
                         return 599  # oversized: ambiguous, treated as unknown
                 return response.status_code
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, TimeoutError, ValueError):
             return 598  # transport failure: ambiguous, treated as unknown
 
 
@@ -503,14 +536,15 @@ def write_handler_factory(delegate: DelegatedAdmin, env: Mapping[str, str] | Non
         audience=audience,
         max_ttl=max_ttl,
     )
-    store = GatewayStore(overrides.pop("state_db", None) or _required(values, STATE_DB_ENV))
+    store = GatewayStore(overrides.pop("state_db", None) or _required(values, STATE_DB_ENV), initialize=False)
     key_fingerprint = hashlib.sha256(key_bytes).hexdigest()
-    recorded = store.meta_get("key_fingerprint")
-    if recorded is None:
-        store.meta_set("key_fingerprint", key_fingerprint)
-        store.meta_set("gateway_config_revision", str(GATEWAY_CONFIG_REVISION))
-    elif recorded != key_fingerprint or store.meta_get("gateway_config_revision") != str(GATEWAY_CONFIG_REVISION):
-        raise StoreError("The gateway store does not match this installation's key or configuration revision")
+    try:
+        store_id = Path(key_path).with_name(STORE_BINDING_FILE).read_text().strip()
+    except OSError as exc:
+        raise StoreError("The gateway replay store binding is missing") from exc
+    store_binding = store_id, key_fingerprint, GATEWAY_CONFIG_REVISION
+    if not store.matches_installation(*store_binding):
+        raise StoreError("The gateway replay store does not match the installation")
     upstream = (overrides.pop("upstream_origin", None) or values.get(UPSTREAM_ORIGIN_ENV) or "http://keycloak:8080").strip()
     endpoint = urlsplit(upstream)
     if (
@@ -526,16 +560,14 @@ def write_handler_factory(delegate: DelegatedAdmin, env: Mapping[str, str] | Non
     fault = (values.get(FAULT_ENV) or "").strip()
     if fault and fault not in FAULTS:
         raise DelegationError(f"{FAULT_ENV} must be one of {', '.join(FAULTS)}")
-    # The demo clock source is the edge's own nginx listener in this namespace:
-    # nginx answers every request with a Date header, while the Keycloak build
-    # behind it does not. A CA file lets the measurement trust the demo PKI.
+    # The operator configures an independent synchronized HTTPS time source.
     clock_ca = (values.get(CLOCK_CA_ENV) or "").strip()
     try:
         clock_transport = httpx.HTTPTransport(verify=clock_ca) if clock_ca else None
     except (OSError, ValueError) as exc:
         raise DelegationError(f"cannot load {CLOCK_CA_ENV}") from exc
     clock_gate = ClockGate(
-        overrides.pop("clock_source", None) or (values.get(CLOCK_SOURCE_ENV) or "").strip() or upstream + "/",
+        overrides.pop("clock_source", None) or (values.get(CLOCK_SOURCE_ENV) or "").strip() or DEFAULT_SOURCE_URL,
         overrides.pop("clock_evidence", None) or _required(values, CLOCK_EVIDENCE_ENV),
         max_age=float(values.get(CLOCK_MAX_AGE_ENV) or DEFAULT_MAX_AGE_SECONDS),
         skew_budget=float(values.get(CLOCK_SKEW_ENV) or DEFAULT_SKEW_BUDGET_SECONDS),
@@ -548,6 +580,7 @@ def write_handler_factory(delegate: DelegatedAdmin, env: Mapping[str, str] | Non
         clock_gate=clock_gate,
         upstream_origin=upstream.rstrip("/"),
         fault=fault,
+        store_binding=store_binding,
         **overrides,
     )
 
@@ -589,7 +622,7 @@ def build_app(delegate: DelegatedAdmin, readiness=None) -> Starlette:
         return Response(status_code=status)
 
     async def gateway_readiness(_request: Request) -> Response:
-        # Loopback-only: the healthcheck asks whether the gateway is fully ready
+        # The healthcheck and the private TLS handoff ask if the gateway is ready
         # (socket, store, clock, protocol). It answers a status, never a permit.
         # The readiness call re-measures stale clock evidence, so a healthy
         # container heals its own evidence instead of flapping unhealthy.
@@ -604,7 +637,7 @@ def build_app(delegate: DelegatedAdmin, readiness=None) -> Starlette:
     return Starlette(
         routes=[
             Route(ADMIN_CHECK_PATH, admin_check, methods=["GET"]),
-            Route(READINESS_PATH, gateway_readiness, methods=["GET"]),
+            Route(ADMIN_READY_PATH, gateway_readiness, methods=["GET"]),
         ]
     )
 
@@ -665,7 +698,7 @@ def _readiness_report(handler: ApprovedWriteHandler | None, socket_path: str) ->
     store_ready = clock_ready = False
     if handler is not None:
         try:
-            store_ready = bool(handler.store.store_id())
+            store_ready = handler.store_is_current()
         except StoreError:
             store_ready = False
         clock_ready = handler.clock_gate.is_valid()
@@ -703,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
             print("--reconcile requires --mark and --reason", file=sys.stderr)
             return 2
         try:
-            store = GatewayStore(_required(dict(os.environ), STATE_DB_ENV))
+            store = GatewayStore(_required(dict(os.environ), STATE_DB_ENV), initialize=False)
             attempt = store.reconcile(args.reconcile, outcome=args.mark, reason=args.reason)
         except (StoreError, DelegationError) as exc:
             print(f"reconciliation failed: {type(exc).__name__}", file=sys.stderr)
@@ -720,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         # The operator inspection path: an unresolved attempt blocks further fixture
         # writes, so the list is the gate an operator works through before signing again.
         try:
-            store = GatewayStore(_required(dict(os.environ), STATE_DB_ENV))
+            store = GatewayStore(_required(dict(os.environ), STATE_DB_ENV), initialize=False)
             open_attempts = store.unresolved()
         except (StoreError, DelegationError) as exc:
             print(f"inspection failed: {type(exc).__name__}", file=sys.stderr)

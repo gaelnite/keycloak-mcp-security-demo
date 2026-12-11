@@ -20,6 +20,7 @@ from bootstrap import origin
 from clock_evidence import (
     DEFAULT_MAX_AGE_SECONDS,
     DEFAULT_SKEW_BUDGET_SECONDS,
+    DEFAULT_SOURCE_URL,
     ClockEvidenceError,
     load_evidence,
 )
@@ -33,6 +34,7 @@ def require_clock_evidence() -> None:
             os.environ.get("KC_MCP_CLOCK_EVIDENCE_FILE", "/clock/evidence.json").strip() or "/clock/evidence.json",
             max_age=float(os.environ.get("KC_MCP_CLOCK_MAX_AGE", "") or DEFAULT_MAX_AGE_SECONDS),
             skew_budget=float(os.environ.get("KC_MCP_CLOCK_SKEW_BUDGET", "") or DEFAULT_SKEW_BUDGET_SECONDS),
+            expected_source=os.environ.get("KC_MCP_CLOCK_SOURCE_URL", "").strip() or DEFAULT_SOURCE_URL,
         )
     except (ClockEvidenceError, OSError, ValueError) as exc:
         raise SystemExit("clock evidence is missing, stale or skewed; signing is disabled") from exc

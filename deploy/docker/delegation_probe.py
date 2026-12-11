@@ -93,15 +93,14 @@ def verify(tokens):
         assert client.post(write_route + "/", headers=headers).status_code == 404, "trailing-slash write route was not refused"
         assert client.post(write_route + "//", headers=headers).status_code == 404, "double-slash write route was not refused"
         assert client.post(write_route, headers=headers, params={"x": "1"}).status_code == 400, "query-bearing write was not refused"
-        # Duplicate security headers never arrive as two authoritative values:
-        # nginx joins them, and the joined proof is not a valid token.
+        # The gateway rejects duplicate security headers at the wire boundary.
         duplicated = [
             ("Authorization", f"Bearer {write_token}"),
             ("X-Operator-Approval", "a.b.c"),
             ("X-Operator-Approval", "a.b.c"),
             ("X-Approved-Locale", "de"),
         ]
-        assert client.post(write_route, headers=duplicated).status_code == 403, "a duplicated proof was not refused"
+        assert client.post(write_route, headers=duplicated).status_code == 400, "a duplicated proof was not refused"
         # A nonempty body is refused, never silently discarded.
         assert client.post(
             write_route, headers={**headers, "X-Operator-Approval": "a.b.c", "X-Approved-Locale": "de"},

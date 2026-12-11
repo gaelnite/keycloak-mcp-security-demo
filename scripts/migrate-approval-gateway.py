@@ -25,6 +25,7 @@ keys: the backup manifest records identifiers and fingerprints only.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -38,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILES = "deploy/docker/compose.yaml:deploy/docker/compose.interactive.yaml:deploy/docker/compose.delegated.yaml"
 # Components that can serve (or route to) the old direct write route. They must
 # be stopped and unable to auto-restart before the migration touches volumes.
-WRITE_PATH_SERVICES = ("mcp", "edge", "admin-gateway", "mcp-relay")
+WRITE_PATH_SERVICES = ("mcp", "edge", "admin-gateway", "mcp-relay", "keycloak")
 
 
 def compose_prefix(project: str, port: int) -> tuple[list[str], dict[str, str]]:
@@ -46,7 +47,7 @@ def compose_prefix(project: str, port: int) -> tuple[list[str], dict[str, str]]:
               "-f", "deploy/docker/compose.yaml",
               "-f", "deploy/docker/compose.interactive.yaml",
               "-f", "deploy/docker/compose.delegated.yaml"]
-    environment = {**os.environ, "KC_MCP_DEMO_PORT": str(port), "COMPOSE_FILE": COMPOSE_FILES}
+    environment = {**os.environ, "COMPOSE_PROJECT_NAME": project, "KC_MCP_DEMO_PORT": str(port), "COMPOSE_FILE": COMPOSE_FILES}
     return prefix, environment
 
 
@@ -90,11 +91,13 @@ def stopped_write_path_containers(states: dict[str, str]) -> list[str]:
 
 def image_ids(prefix: list[str], environment: dict) -> dict[str, str]:
     manifest = {}
-    for service in ("mcp", "demo-tools"):
-        try:
-            manifest[service] = run(prefix, environment, "images", service, "--format", "{{.ID}}").strip()
-        except RuntimeError:
-            manifest[service] = "unavailable"
+    for service in ("mcp", "keycloak", "postgres"):
+        container = run(prefix, environment, "ps", "--all", "-q", service).strip()
+        if not container or "\n" in container:
+            raise RuntimeError(f"Cannot identify exactly one {service} container")
+        manifest[service] = run(["docker"], environment, "inspect", "--format", "{{.Image}}", container).strip()
+        if not manifest[service].startswith("sha256:"):
+            raise RuntimeError(f"Cannot identify the {service} container image")
     return manifest
 
 
@@ -103,8 +106,6 @@ def main() -> int:
     parser.add_argument("--project", required=True)
     parser.add_argument("--port", type=int, default=49448)
     parser.add_argument("--backup-dir", default=None)
-    parser.add_argument("--skip-db-dump", action="store_true",
-                        help="accept a backup without the Keycloak database (only when postgres is intentionally down)")
     args = parser.parse_args()
 
     prefix, environment = compose_prefix(args.project, args.port)
@@ -125,17 +126,23 @@ def main() -> int:
     # Disable auto-restart on the stopped write-path components so nothing can
     # resurrect the old listener during maintenance.
     for container in stopped_write_path_containers(states):
-        subprocess.run(["docker", "update", "--restart=no", container], check=False,  # noqa: S603, S607
-                       capture_output=True, text=True)
+        run(["docker"], environment, "update", "--restart=no", container)
+        policy = run(["docker"], environment, "inspect", "--format", "{{.HostConfig.RestartPolicy.Name}}", container).strip()
+        if policy != "no":
+            raise RuntimeError("Could not fence a stopped service's restart policy")
+
+    if write_path_containers(container_states(prefix, environment)):
+        raise RuntimeError("A fenced service restarted during migration preflight")
 
     postgres_up = any("-postgres-" in name and state == "running" for name, state in states.items())
-    if not postgres_up and not args.skip_db_dump:
+    if not postgres_up:
         print("Refusing without a running postgres for the matched Keycloak database backup; "
-              "start postgres only, or pass --skip-db-dump and accept an incomplete backup.", file=sys.stderr)
+              "start postgres only.", file=sys.stderr)
         return 2
 
-    backup_dir = Path(args.backup_dir) if args.backup_dir else \
+    backup_dir = (Path(args.backup_dir) if args.backup_dir else \
         ROOT / f"migration-backup-{args.project}-{time.strftime('%Y%m%d-%H%M%S')}"
+    ).resolve()
     if backup_dir.exists() and any(backup_dir.iterdir()):
         print(f"Backup directory {backup_dir} exists and is not empty; choose a new one.", file=sys.stderr)
         return 2
@@ -169,7 +176,7 @@ def main() -> int:
             manifest["keycloak_db_dump"] = True
         with tempfile.TemporaryDirectory(prefix="migration-overlay-") as overlay_dir:
             overlay = Path(overlay_dir) / "backup-mount.yaml"
-            overlay.write_text(f"services:\n  migrator:\n    volumes:\n      - {backup_dir}:/backup\n")
+            overlay.write_text(f"services:\n  migrator:\n    volumes:\n      - {json.dumps(str(backup_dir) + ':/backup')}\n")
             for stage in ("preflight", "backup", "migrate", "verify"):
                 output = run(prefix + ["-f", str(overlay)], environment,
                              "run", "--rm", "--no-deps", "migrator", "--stage", stage, timeout=900)
@@ -185,9 +192,20 @@ def main() -> int:
         os.chmod(manifest_path, 0o600)
 
     print(f"Migration complete. Matched backup: {backup_dir}")
-    print("Next: rebuild the images from the upgraded code, `docker compose up -d --wait`, then run scripts/verify-delegation.py.")
+    print("Next: follow the maintenance start and readiness checks in docs/runbooks/migrate-approval-gateway.md.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Serialize the complete host-side sequence, including pg_dump and all
+    # one-shot stages. The volume lock independently protects the mutation.
+    lock_dir = Path(tempfile.gettempdir()) / f"kc-approval-migration-{os.getuid()}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    if lock_dir.is_symlink() or lock_dir.stat().st_uid != os.getuid() or lock_dir.stat().st_mode & 0o077:
+        raise SystemExit("Unsafe migration lock directory")
+    with (lock_dir / "all-projects.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another migration holds the host lock") from None
+        raise SystemExit(main())

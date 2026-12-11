@@ -1,4 +1,4 @@
-"""Offline migration of a delegated install from edge revision 1-3 to 4.
+"""Offline migration of a delegated install from edge revision 3 to 4.
 
 Run inside the one-shot `migrator` service while the installation is stopped,
 under the lock scripts/migrate-approval-gateway.py acquires:
@@ -28,8 +28,7 @@ on the MCP volume), the trust material and the database.  The signer identity
 is preserved by verifying, at preflight, that the operator key really
 corresponds to the mounted public key.
 
-A missing legacy replay database is ambiguous unless the installation
-evidence proves a fresh unused install; anything else aborts.  No JWT, key
+A missing legacy replay database is ambiguous and aborts migration. No JWT, key
 material or database content is ever printed.
 """
 
@@ -48,10 +47,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-import bootstrap
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from gateway_store import SCHEMA_VERSION, GatewayStore, StoreError
+
+import bootstrap
+from gateway_store import SCHEMA_VERSION, STORE_BINDING_FILE, GatewayStore, StoreError
 
 ROOT = Path("/install")
 # Volume directories the migration stages, backs up and verifies. The backup
@@ -119,8 +119,8 @@ def signer_fingerprint() -> tuple[str, bytes]:
 def preflight() -> dict:
     base = installed_origin()
     revision = installed_revision()
-    if revision > bootstrap.EDGE_CONFIG_REVISION:
-        raise MigrationError(f"Installed revision {revision} is newer than this migrator supports ({bootstrap.EDGE_CONFIG_REVISION})")
+    if revision not in (3, bootstrap.EDGE_CONFIG_REVISION):
+        raise MigrationError(f"Unsupported installed revision {revision}; only revision 3 to 4 is supported")
     fingerprint, _ = signer_fingerprint()
     expected_port = os.environ.get("DEMO_PORT", "").strip()
     if expected_port and base != f"https://localhost:{expected_port}":
@@ -192,20 +192,16 @@ def _import_legacy(store: GatewayStore, revision: int) -> int:
     with tempfile.TemporaryDirectory(prefix="legacy-read-") as temporary:
         copy = _copy_legacy_replay(Path(temporary))
         if copy is None:
-            # Missing database: ambiguous unless the evidence proves a fresh, unused install.
-            leftovers = sorted(entry.name for entry in (ROOT / "approval-state").iterdir() if entry.name != ".initialized")
-            if leftovers or not (ROOT / "state" / "origin").exists():
-                raise MigrationError(
-                    "The legacy replay database is missing without proof of a fresh unused install; "
-                    "restore it from the matched backup or abandon the install"
-                )
-            store.meta_set("imported_from_revision", str(revision))
-            store.meta_set("imported_count", "0")
-            store.meta_set("imported_evidence", "fresh-unused-install")
-            store.meta_set("imported_at", str(now))
-            print("No legacy replay state: recorded as a fresh unused installation")
-            return 0
+            raise MigrationError("The legacy replay database is missing; restore it from the matched backup")
         source_rows = _legacy_rows(copy)
+    marked_count = store.meta_get("imported_count")
+    if marked_count is not None:
+        with closing(sqlite3.connect(gateway_db_path())) as connection:
+            existing = dict(connection.execute("SELECT jti, expires FROM used").fetchall())
+        if (marked_count != str(len(source_rows)) or existing != source_rows
+                or store.meta_get("imported_from_revision") != str(revision)):
+            raise MigrationError("The completed import does not match the legacy replay state")
+        return len(source_rows)
     imported = store.import_used(source_rows, now=now)
     store.meta_set("imported_from_revision", str(revision))
     store.meta_set("imported_count", str(len(source_rows)))
@@ -271,10 +267,15 @@ def migrate() -> None:
             raise MigrationError("The gateway store was created for a different approval key")
         store.meta_set("key_fingerprint", state["key_fingerprint"])
         store.meta_set("gateway_config_revision", str(bootstrap.EDGE_CONFIG_REVISION))
-        if store.meta_get("imported_count") is None:
-            _import_legacy(store, revision)
+        # Even a marked partial import must be checked against the source before
+        # the revision advances. import_used verifies every stored expiry.
+        _import_legacy(store, revision)
         _stage_config(base)
         _stage_volumes()
+        binding = ROOT / "approval-pub" / STORE_BINDING_FILE
+        if binding.exists() and binding.read_text().strip() != store.store_id():
+            raise MigrationError("The staged replay store does not match the existing installation binding")
+        bootstrap.write_file(binding, (store.store_id() + "\n").encode(), 0o444)
         # The revision marker advances last: until it lands, bootstrap keeps this
         # installation's serving disabled and every rerun re-verifies the steps above.
         bootstrap.write_file(ROOT / "state" / "edge-config-revision", f"{bootstrap.EDGE_CONFIG_REVISION}\n".encode(), 0o400)
@@ -292,15 +293,12 @@ def verify() -> None:
         raise MigrationError("The installed edge configuration does not match this image's rendering")
     if (ROOT / "relay" / "nginx.conf").read_bytes() != rendered_relay:
         raise MigrationError("The installed relay configuration does not match this image's rendering")
-    store = GatewayStore(str(gateway_db_path()))
-    if store.meta_get("key_fingerprint") != state["key_fingerprint"]:
-        raise MigrationError("The gateway store key fingerprint does not match the installation")
-    if store.meta_get("gateway_config_revision") != str(bootstrap.EDGE_CONFIG_REVISION):
-        raise MigrationError("The gateway store does not record the current configuration revision")
+    store = GatewayStore(str(gateway_db_path()), initialize=False)
+    binding = (ROOT / "approval-pub" / STORE_BINDING_FILE).read_text().strip()
+    if not store.matches_installation(binding, state["key_fingerprint"], bootstrap.EDGE_CONFIG_REVISION):
+        raise MigrationError("The replay store does not match the installed binding")
     if store.meta_get("imported_count") is None:
         raise MigrationError("The legacy replay import was never marked complete")
-    if store.store_id() == "":
-        raise MigrationError("The gateway store has no identity")
     print("Migration verified: revision, configuration, key fingerprint and replay import all match")
 
 

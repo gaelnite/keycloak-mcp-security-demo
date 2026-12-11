@@ -52,11 +52,7 @@ services:
       KC_MCP_APPROVAL_AUDIENCE: https://localhost:${KC_MCP_DEMO_PORT:-49443}/mcp
       KC_MCP_APPROVAL_MAX_TTL: "90"
       KC_MCP_CLOCK_EVIDENCE_FILE: /clock/evidence.json
-      # The clock source is the edge's own nginx listener in this namespace:
-      # nginx answers every request with a Date header; the Keycloak build
-      # behind it does not. The demo PKI CA makes the measurement verifiable.
-      KC_MCP_CLOCK_SOURCE_URL: https://localhost:8801/
-      KC_MCP_CLOCK_CA_FILE: /trust/edge-ca.pem
+      KC_MCP_CLOCK_SOURCE_URL: ${KC_MCP_CLOCK_SOURCE_URL:-https://www.google.com/generate_204}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - edge-trust:/trust:ro
@@ -183,6 +179,7 @@ services:
     environment:
       DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
       KC_MCP_CLOCK_EVIDENCE_FILE: /clock/evidence.json
+      KC_MCP_CLOCK_SOURCE_URL: ${KC_MCP_CLOCK_SOURCE_URL:-https://www.google.com/generate_204}
     volumes:
       - approval-operator:/operator:ro
       - clock-evidence:/clock:ro

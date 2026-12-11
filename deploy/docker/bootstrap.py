@@ -1,6 +1,7 @@
 """Create the isolated demo's first-install inputs in Docker-managed volumes."""
 
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -15,6 +16,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from desktop_oauth import DESKTOP_CLIENT_ID, DESKTOP_REDIRECT
 from delegation import ADMIN_CHECK_PORT, ADMIN_SCOPE, admin_audience_for, spiffe_subject
+from gateway_store import STORE_BINDING_FILE, GatewayStore
 from tool_registry import CAPABILITIES, LOCALE_FIXTURE_ID, LOCALES, USERS_READ
 
 ROOT = Path("/install")
@@ -303,7 +305,8 @@ def configure_desktop(realm, base, passwords):
     ]
     realm["users"].append({
         "id": LOCALE_FIXTURE_ID, "username": "demo-locale-target", "enabled": False,
-        "attributes": {"locale": ["en"]},
+        "firstName": "Locale", "lastName": "Fixture",
+        "attributes": {"locale": ["en"], "fixture-marker": ["preserve"]},
     })
 
 
@@ -562,6 +565,11 @@ def install(base):
                 raise RuntimeError("Demo origin or profile differs from the installed project. Use the original settings or a new project.")
             if delegated:
                 _require_current_revision(state)
+                approval = ROOT / "approval-pub"
+                store = GatewayStore(str(ROOT / "gateway-state" / "gateway.sqlite3"), initialize=False)
+                fingerprint = hashlib.sha256((approval / "approval.pub").read_bytes()).hexdigest()
+                if not store.matches_installation((approval / STORE_BINDING_FILE).read_text().strip(), fingerprint, EDGE_CONFIG_REVISION):
+                    raise RuntimeError("The gateway replay store differs from the installed binding. Restore it from a consistent backup.")
             for directory, (_, _, _, files) in layout.items():
                 if not all((ROOT / directory / filename).is_file() for filename in files):
                     raise RuntimeError(f"Installation input volume {directory} is incomplete. Restore it from a consistent backup.")
@@ -585,9 +593,16 @@ def install(base):
                     mode = 0o444
                 write_file(path / filename, config[directory][filename], mode, uid, gid)
         seed_volume_markers()
-        write_file(marker, stamp.encode(), 0o400)
         if delegated:
+            database = ROOT / "gateway-state" / "gateway.sqlite3"
+            store = GatewayStore(str(database))
+            fingerprint = hashlib.sha256(config["approval-pub"]["approval.pub"]).hexdigest()
+            store.meta_set("key_fingerprint", fingerprint)
+            store.meta_set("gateway_config_revision", str(EDGE_CONFIG_REVISION))
+            os.chown(database, GATEWAY_UID, GATEWAY_GID)
+            write_file(ROOT / "approval-pub" / STORE_BINDING_FILE, (store.store_id() + "\n").encode(), 0o444)
             write_file(state / "edge-config-revision", f"{EDGE_CONFIG_REVISION}\n".encode(), 0o400)
+        write_file(marker, stamp.encode(), 0o400)
         print("Generated demo PKI, database credential and realm import")
 
 

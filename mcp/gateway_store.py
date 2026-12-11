@@ -26,17 +26,20 @@ No JWT, bearer, request body or raw exception text is ever stored or returned.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
 import stat
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 2
+STORE_BINDING_FILE = "gateway-store-id"
 # Bounded retention for resolved attempts; `unknown` attempts are never pruned.
 RESOLVED_RETENTION_SECONDS = 30 * 24 * 3600
 RATE_LIMIT = 10
@@ -72,8 +75,9 @@ class Reservation:
     attempt: Attempt | None = None
 
 
-def _private_database(path: str) -> None:
-    handle = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+def _private_database(path: str, *, create: bool = True) -> None:
+    flags = os.O_NOFOLLOW | os.O_RDWR
+    handle = os.open(path, flags | os.O_CREAT if create else flags, 0o600)
     try:
         mode = os.fstat(handle).st_mode
         if not stat.S_ISREG(mode) or mode & 0o077:
@@ -83,34 +87,37 @@ def _private_database(path: str) -> None:
 
 
 class GatewayStore:
-    def __init__(self, path: str, *, clock: Any = time.time, schema_version: int = SCHEMA_VERSION) -> None:
+    def __init__(
+        self, path: str, *, clock: Any = time.time, schema_version: int = SCHEMA_VERSION, initialize: bool = True
+    ) -> None:
         self.path = path
         self.clock = clock
         try:
-            _private_database(path)
+            _private_database(path, create=initialize)
             with closing(self._connect()) as connection, connection:
-                connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-                connection.execute("CREATE TABLE IF NOT EXISTS used (jti TEXT PRIMARY KEY, expires REAL NOT NULL)")
-                connection.execute(
-                    "CREATE TABLE IF NOT EXISTS attempts ("
-                    "ref TEXT PRIMARY KEY, actor TEXT NOT NULL, jti TEXT NOT NULL, "
-                    "target TEXT NOT NULL, locale TEXT NOT NULL, created REAL NOT NULL, updated REAL, "
-                    "outcome TEXT NOT NULL CHECK (outcome IN ('unknown', 'applied', 'rejected')), "
-                    "inspected_at REAL, inspection_reason TEXT)"
-                )
-                connection.execute("CREATE TABLE IF NOT EXISTS rate_events (actor TEXT NOT NULL, ts REAL NOT NULL)")
-                connection.execute("CREATE INDEX IF NOT EXISTS rate_events_ts ON rate_events (ts)")
+                if initialize:
+                    connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    connection.execute("CREATE TABLE IF NOT EXISTS used (jti TEXT PRIMARY KEY, expires REAL NOT NULL)")
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS attempts ("
+                        "ref TEXT PRIMARY KEY, actor TEXT NOT NULL, jti TEXT NOT NULL, "
+                        "target TEXT NOT NULL, locale TEXT NOT NULL, created REAL NOT NULL, updated REAL, "
+                        "outcome TEXT NOT NULL CHECK (outcome IN ('unknown', 'applied', 'rejected')), "
+                        "inspected_at REAL, inspection_reason TEXT)"
+                    )
+                    connection.execute("CREATE TABLE IF NOT EXISTS rate_events (actor TEXT NOT NULL, ts REAL NOT NULL)")
+                    connection.execute("CREATE INDEX IF NOT EXISTS rate_events_ts ON rate_events (ts)")
                 row = connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-                if row is None:
+                if row is None and initialize:
                     connection.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", (str(schema_version),))
                     connection.execute("INSERT INTO meta (key, value) VALUES ('store_id', ?)", (uuid.uuid4().hex,))
-                elif str(row[0]) != str(schema_version):
+                elif row is None or str(row[0]) != str(schema_version):
                     raise StoreError("The gateway store has an incompatible schema version; restore the matched backup or migrate")
         except (OSError, sqlite3.Error) as exc:
             raise StoreError("Could not initialize the gateway store") from exc
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=2.0)
+        connection = sqlite3.connect(f"{Path(self.path).absolute().as_uri()}?mode=rw", uri=True, timeout=2.0)
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA busy_timeout=2000")
         return connection
@@ -141,6 +148,33 @@ class GatewayStore:
             raise StoreError("The gateway store has no identity record")
         return identity
 
+    def matches_installation(self, store_id: str, key_fingerprint: str, config_revision: int) -> bool:
+        expected = {
+            "store_id": store_id, "key_fingerprint": key_fingerprint,
+            "gateway_config_revision": str(config_revision), "schema_version": str(SCHEMA_VERSION),
+        }
+        try:
+            with closing(self._connect()) as connection:
+                records = dict(connection.execute("SELECT key, value FROM meta").fetchall())
+        except sqlite3.Error as exc:
+            raise StoreError("The gateway store is unavailable") from exc
+        return bool(store_id) and all(records.get(key) == value for key, value in expected.items())
+
+    @contextmanager
+    def dispatch_lock(self, *, reconciliation: bool = False):
+        """Let write requests race in SQLite while excluding operator reconciliation."""
+        lock_path = self.path + ".dispatch.lock"
+        try:
+            _private_database(lock_path)
+            with open(lock_path, "rb") as lock:
+                mode = fcntl.LOCK_EX if reconciliation else fcntl.LOCK_SH
+                fcntl.flock(lock, mode | fcntl.LOCK_NB)
+                yield
+        except BlockingIOError as exc:
+            raise StoreError("An in-flight dispatch or reconciliation holds the gateway lock") from exc
+        except OSError as exc:
+            raise StoreError("The gateway dispatch lock is unavailable") from exc
+
     # -- consume and record -------------------------------------------------
     def reserve(self, *, jti: str, expires_at: float, actor: str, target: str, locale: str, fixture: str) -> Reservation:
         """Spend `jti` and open an `unknown` attempt atomically, or refuse.
@@ -151,11 +185,11 @@ class GatewayStore:
         `unresolved` means an earlier attempt on `fixture` is still open: the
         caller must deny, because a fresh approval may not race an unknown write.
         """
-        now = self.clock()
         try:
             connection = self._connect()
             try:
                 connection.execute("BEGIN IMMEDIATE")
+                now = self.clock()
                 connection.execute("DELETE FROM used WHERE expires <= ?", (now,))
                 connection.execute(
                     "DELETE FROM attempts WHERE outcome IN ('applied', 'rejected') AND updated <= ?",
@@ -211,10 +245,8 @@ class GatewayStore:
 
         Every pair lands in one `BEGIN IMMEDIATE` transaction, an existing id
         must carry the exact same expiry, and the destination is verified
-        against the source before the transaction commits.  An expired row
-        missing from the destination is tolerated only because a prior run's
-        gateway may legitimately have pruned it; on a first import nothing has
-        been pruned, so the sets must match exactly.
+        against the source before the transaction commits. This is only used
+        before revision advancement, when the destination must match exactly.
         """
         try:
             with closing(self._connect()) as connection, connection:
@@ -229,9 +261,8 @@ class GatewayStore:
                     connection.execute("INSERT INTO used (jti, expires) VALUES (?, ?)", (jti, expires))
                     imported += 1
                 verified = dict(connection.execute("SELECT jti, expires FROM used").fetchall())
-                for jti, expires in rows.items():
-                    if verified.get(jti) != expires and expires > now:
-                        raise StoreError("The imported replay set does not match the legacy database")
+                if verified != dict(rows):
+                    raise StoreError("The imported replay set does not match the legacy database")
                 return imported
         except sqlite3.Error as exc:
             raise StoreError("The legacy replay import failed") from exc
@@ -275,7 +306,7 @@ class GatewayStore:
         if not reason or len(reason) > 32 or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for character in reason):
             raise StoreError("The inspection reason must be a bounded lowercase token")
         try:
-            with closing(self._connect()) as connection, connection:
+            with self.dispatch_lock(reconciliation=True), closing(self._connect()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 row = connection.execute(
                     "SELECT ref, actor, jti, target, locale, created, outcome, updated, inspected_at, inspection_reason "
@@ -302,18 +333,20 @@ class GatewayStore:
     def rate_limit(self, actor: str, *, limit: int = RATE_LIMIT, window: float = RATE_WINDOW_SECONDS) -> bool:
         """Record one write request for `actor`; False once the window is full.
 
-        The event counts even when it overflows the limit, so a rejected actor
-        cannot keep probing for free.  Persisted: workers and restarts share it.
+        Admit at most `limit` entries per actor and window, including requests
+        whose proofs later fail. Workers and restarts share the persisted window.
         """
         now = self.clock()
         try:
             with closing(self._connect()) as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 connection.execute("DELETE FROM rate_events WHERE ts <= ?", (now - window,))
-                connection.execute("INSERT INTO rate_events (actor, ts) VALUES (?, ?)", (actor, now))
                 count = connection.execute(
                     "SELECT count(*) FROM rate_events WHERE actor = ? AND ts > ?", (actor, now - window)
                 ).fetchone()[0]
-                return int(count) <= limit
+                if count >= limit:
+                    return False
+                connection.execute("INSERT INTO rate_events (actor, ts) VALUES (?, ?)", (actor, now))
+                return True
         except sqlite3.Error as exc:
             raise StoreError("The gateway rate limiter is unavailable") from exc

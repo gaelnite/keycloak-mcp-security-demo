@@ -116,15 +116,17 @@ def exercise(gate, directory):
             input=sql).strip()
 
     def fixture_state():
-        # The full persisted target surface: identity, enablement, roles and the
-        # locale attribute (Keycloak 26 stores attributes one row per value).
-        # Any write that should not have happened shows up here.
-        return db_query(
-            "SELECT u.username, u.enabled, "
-            "(SELECT count(*) FROM user_role_mapping m WHERE m.user_id = u.id), "
-            "coalesce((SELECT a.value FROM user_attribute a "
-            "WHERE a.user_id = u.id AND a.name = 'locale' LIMIT 1), '') "
-            f"FROM user_entity u WHERE u.id = '{LOCALE_FIXTURE_ID}'")
+        # Observe persisted user data, exact role mappings and attribute values
+        # independently of the MCP projection.
+        return json.loads(db_query(
+            "SELECT jsonb_build_object('user', to_jsonb(u), "
+            "'roles', (SELECT jsonb_agg(m.role_id ORDER BY m.role_id) "
+            "FROM user_role_mapping m WHERE m.user_id = u.id), "
+            "'attributes', (SELECT jsonb_agg(jsonb_build_array(a.name, a.value) ORDER BY a.name, a.value) "
+            "FROM user_attribute a WHERE a.user_id = u.id AND a.name <> 'locale'), "
+            "'locale', (SELECT jsonb_agg(a.value ORDER BY a.value) FROM user_attribute a "
+            "WHERE a.user_id = u.id AND a.name = 'locale')) "
+            f"FROM user_entity u WHERE u.id = '{LOCALE_FIXTURE_ID}'"))
 
     def all_update_events():
         # Every successful UPDATE against the fixture from any client or actor —
@@ -445,6 +447,7 @@ WHERE c.client_id = '{requester}' AND u.username = 'demo-realm-admin'
         print("The delegated write session cannot discover or call either legacy write tool.")
         scope_required(writer.call("list_users"), USERS_READ)
         before = locale()
+        persisted_before = fixture_state()
         starting_event_count = matching_admin_updates()
         new_locale = "de" if before != "de" else "fr"
         prompt = call(writer, new_locale)
@@ -458,6 +461,8 @@ WHERE c.client_id = '{requester}' AND u.username = 'demo-realm-admin'
         try:
             outcome = call(writer, new_locale, approval=valid)
             assert outcome.get("updated") is True and locale() == new_locale, "The fixture locale did not change"
+            assert fixture_state() == {**persisted_before, "locale": [new_locale]}, \
+                "The approved write changed persisted fixture data besides locale"
             assert "already been used" in call(writer, new_locale, approval=valid)["error"]
             gate.invoke("restart", "-t", "10", "mcp")
             deadline = time.monotonic() + 40
@@ -479,6 +484,7 @@ WHERE c.client_id = '{requester}' AND u.username = 'demo-realm-admin'
             if locale() != before:
                 restore = sign(call(writer, before)["approval_request"])
                 assert call(writer, before, approval=restore).get("updated") is True and locale() == before
+        assert fixture_state() == persisted_before, "The signed restoration did not restore the exact fixture state"
         expected = starting_event_count + 2
         observed = wait_for(matching_admin_updates, expected)
         assert observed == expected, \
