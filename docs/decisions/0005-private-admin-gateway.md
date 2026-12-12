@@ -62,3 +62,9 @@ assumes a trusted MCP process and host. The gateway enforces the request
 route. Correct construction of the write body remains MCP's responsibility.
 [Gateway configuration](../../deploy/docker/private-admin.conf) ·
 [Live delegation probe](../../deploy/docker/delegation_probe.py)
+
+**Update — revision 4 (approved-write gateway).** The deferred position above
+was revisited: the gateway now exposes a single envelope route and constructs
+the upstream locale PUT itself from verified claims, so correct construction
+of the write body is the gateway's responsibility, not MCP's. Current behavior:
+[delegation guide](../MCP-DELEGATION.md).

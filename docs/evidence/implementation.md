@@ -26,7 +26,9 @@ These files implement the Docker profiles described in the [verification record]
 - `mcp/delegation.py` obtains capability-specific SVIDs, exchanges the verified human token, and validates
   the downstream token. `deploy/docker/private-admin.conf` restricts the private gateway by method and
   route, consulting the check in `mcp/admin_gateway.py`, which runs as its own container without Workload
-  API access; `mcp/approval.py` checks one-time signed write approvals.
+  API access and constructs the approved locale write upstream; `mcp/approval.py` verifies signed write
+  approvals, the gateway's durable store (`mcp/gateway_store.py`) consumes each one once, and
+  `mcp/clock_evidence.py` gates signing and writing on fresh clock-sync evidence.
 
 ## Profile behavior
 

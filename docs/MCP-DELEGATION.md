@@ -4,8 +4,9 @@ This profile layers capability-specific Keycloak token exchange and a private
 Admin gateway onto the interactive Docker demo. Use a fresh Compose project and
 unused loopback port. The first install binds its persistent volumes to that
 profile and origin. Run these commands from the repository root. Rebuilding an
-existing delegated project with this image migrates only the derived edge
-configuration in place; certificate, database and approval state survive.
+existing delegated project does not migrate it in place: an installation at
+edge configuration revision 3 keeps serving disabled until the offline
+[revision 3 → 4 migration](runbooks/migrate-approval-gateway.md) completes.
 
 ```sh
 delegated_demo() {
@@ -46,13 +47,29 @@ The fixture users and disabled locale target are generated per installation.
 
 3. Return the artifact through a private channel and pass it as `approval` on a
    second call with the same operation, target and locale. It expires in 90
-   seconds and permits one attempt, even if exchange or update fails. Verify the
-   locale with a separate read session before requesting a new approval to
-   restore it. Keep both files and the approval artifact out of shared transcripts.
+   seconds and permits one attempt, even if exchange or update fails: the
+   gateway consumes it and records the attempt before it sends anything
+   upstream. If that attempt's outcome stays unknown, further fixture writes
+   remain blocked until an operator inspects and reconciles it, as described in
+   the [migration runbook](runbooks/migrate-approval-gateway.md#failure-and-recovery).
+   Verify the locale with a separate read session before requesting a new
+   approval to restore it. Keep both files and the approval artifact out of
+   shared transcripts.
 
-The signer has no network and reads its key from a separate volume. MCP mounts
-only the public key; PostgreSQL and MCP do not receive the signing key. A private
-SQLite database atomically records used approvals and survives MCP restarts.
+The signer has no network and reads its key from a separate volume; it refuses
+to sign without fresh clock-sync evidence. MCP mounts only the public key;
+PostgreSQL and MCP do not receive the signing key or a replay database. The
+gateway's private store — a SQLite volume only the gateway writes — atomically
+records consumed approvals and attempts and survives restarts. MCP keeps its
+redacted decision log on its own volume.
+
+The gateway measures its clock offset to an independent HTTPS time source
+(default `https://www.google.com/generate_204`) and writes the evidence to a
+shared volume the signer also validates. Missing, stale (>120 s) or skewed
+(>2 s) evidence disables signing and writing on both sides. Set
+`KC_MCP_CLOCK_SOURCE_URL` on the gateway and the signer to an independently
+operated, synchronized HTTPS endpoint; both must use the same URL. See the
+[runbook's clock section](runbooks/migrate-approval-gateway.md#clock-evidence).
 
 ## Credential and route boundaries
 
@@ -84,9 +101,14 @@ listeners. The sidecar reads
 only the edge CA, receives no Workload API socket or executable, and denies any
 request it cannot parse, so an unreachable checker forwards nothing. It binds
 `ADMIN_CHECK_PORT` (8802), the constant bootstrap injects into the listener and
-validates during bootstrap. MCP builds
-the locale update from the approved locale and fixed fixture ID. Keycloak's Admin
-API role checks still apply. Docker administrators and the operator-run
+validates during bootstrap. The approved write no longer rides the Admin route
+grammar: MCP sends one envelope — the exchanged bearer, the approval and the
+locale, with an empty body — the edge forwards it to the gateway's Unix socket,
+and the gateway, the only component that constructs the upstream Keycloak
+request, rebuilds the target and body from the verified approval and its own
+configuration. Every write-route response carries the gateway protocol version;
+MCP fails closed on a mismatch and never resubmits an indeterminate write.
+Keycloak's Admin API role checks still apply. Docker administrators and the operator-run
 attestation probe are within this demo's trust boundary.
 
 ## Verification and protocol scope
@@ -96,18 +118,26 @@ Keycloak **26.8.2** delegated profile with SPIRE **1.16.0**: PKCE logins,
 scope-filtered reads, projected responses, wrong SVID audience/subject,
 unselected and empty grants, cross-scope and cross-realm denials, public Admin
 denials, the Admin route check served by the sidecar rather than MCP, the
-unreachability of checker and raw upstream from MCP's namespace, denial
-while that sidecar is stopped and projected reads again after it recovers,
-approved locale change/restore, redacted admin
-events and replay after MCP restart. This is profile-specific evidence, not a
-general Keycloak guarantee.
+unreachability of checker, raw upstream and write socket from MCP's namespace,
+denial while that sidecar is stopped and projected reads again after it
+recovers, denial of the removed direct PUT route, the approved locale
+change/restore through the single envelope route, replay and attempt state in
+the gateway store across restarts, unresolved-attempt reconciliation, the rate
+limiter, clock-evidence gating, and redacted admin events. CI runs this
+verifier on every pull request;
+[`scripts/verify-upgrade-migration.py`](../scripts/verify-upgrade-migration.py)
+rehearses the offline migration and must run only on disposable projects. This
+is profile-specific evidence, not a general Keycloak guarantee.
 
 The automated client negotiates MCP protocol `2025-11-25`. The linked current
 MCP specification is `2026-07-28`; that revision is not represented as tested by
 this gate. The separately recorded Codex CLI/app-server `0.169.1` exercise is
 historical client evidence, not a compatibility claim for later versions.
 
-Use `delegated_demo stop` to preserve the stack. Back up the whole project volume
-set together, including signer key and replay database. Restore into an isolated
-project at the original origin and wait for outstanding approvals to expire.
-See the [Docker lifecycle guide](DOCKER.md).
+Use `delegated_demo stop` to preserve the stack. Back up the whole project
+volume set together, including the signer key and the gateway store; the signer
+key and store must be restored as a pair. Restore into an isolated project at
+the original origin and wait for outstanding approvals to expire. For an
+existing revision 3 installation, follow the [migration runbook](runbooks/migrate-approval-gateway.md),
+which adds the matched backup, rollback and reconciliation rules. See the
+[Docker lifecycle guide](DOCKER.md).

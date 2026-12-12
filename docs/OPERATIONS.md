@@ -24,18 +24,21 @@ Use `stop` to pause and preserve the installation. Re-run the same `up --build -
 resume it. `down` removes containers and networks; keep named volumes by omitting `-v`. Do not reuse a
 project's volumes with another profile or origin.
 
-A delegated installation at edge configuration revision 1–3 must be migrated offline before the
-gateway serves it again; the coordinated procedure, backup and recovery rules are in the
-[revision 3 → 4 migration runbook](runbooks/migrate-approval-gateway.md).
+A delegated installation at edge configuration revision 3 keeps serving
+disabled until the offline migration to revision 4 completes; only revision
+3 → 4 is supported, and the upgraded image refuses to migrate an older
+installation in place. The coordinated procedure, backup and recovery rules
+are in the [migration runbook](runbooks/migrate-approval-gateway.md).
 
 ## Backup and restore
 
 Back up the complete set of named volumes for a project together. They contain the realm database,
-bootstrap marker, TLS identity, SPIRE server/agent state, and (for delegated mode) operator signing key
-and approval replay database. The [Docker guide](DOCKER.md) describes the set and trust boundary.
+bootstrap marker, TLS identity, SPIRE server/agent state, and (for delegated mode) the operator signing
+key and the gateway's durable approval store. The [Docker guide](DOCKER.md) describes the set and trust
+boundary.
 
 Restore into an isolated project with the original HTTPS origin, then wait for health checks and repeat
-the profile's smoke verification before clients reconnect. A restored signer key and replay database
+the profile's smoke verification before clients reconnect. A restored signer key and gateway store
 must remain paired. The hosted workflow does not rehearse full disaster recovery or continuous SPIRE
 signing-key rollover.
 
