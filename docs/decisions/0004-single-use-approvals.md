@@ -15,6 +15,13 @@ against the actor, audience, realm, action, tool, fixture, locale, and lifetime.
 Atomically consume its unique ID in SQLite before dispatch. An approval grants
 one attempt. If a later step fails, the next attempt requires a new approval.
 
+**Update — revision 4 (approved-write gateway).** Consumption moved from an
+MCP-local SQLite database to the gateway's durable store
+([`mcp/gateway_store.py`](../../mcp/gateway_store.py)): MCP now verifies the
+signature and forwards the proof, and fresh clock-sync evidence gates signing
+and writes on both sides. One approval, one attempt, and the 90-second expiry
+are unchanged. Current behavior: [delegation guide](../MCP-DELEGATION.md).
+
 ## Alternatives considered
 
 - **Treat the write scope or consent as approval.** Either would authorise a

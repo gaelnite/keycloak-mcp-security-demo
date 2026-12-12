@@ -14,9 +14,10 @@ call, the server checks the token and uses Cedar to decide whether the call
 is allowed. It then authenticates to Keycloak with its own SPIFFE identity,
 issued by SPIRE, and exchanges the user's token for a separate, short-lived
 token with limited permissions for the Keycloak Admin REST API. A private
-gateway restricts which API requests can reach Keycloak. The demo's only
-write, changing the language preference of a disabled test account, also
-requires a separate, single-use approval.
+gateway restricts which API requests can reach Keycloak and is the only
+component that constructs the demo's one write, changing the language
+preference of a disabled test account. That write also requires a separate,
+single-use operator approval.
 
 [![Delegated user lookup in seven steps. Keycloak issues the user-read grant, MCP checks it with Cedar, SPIRE identifies MCP, and Keycloak exchanges the token. The private gateway forwards the read to the Admin REST API, and MCP returns the permitted user fields.](docs/assets/delegated-user-lookup.svg)](docs/MCP-DELEGATION.md)
 
@@ -41,10 +42,13 @@ requires a separate, single-use approval.
    distinct, short-lived Admin token. MCP validates the subject, requester,
    audience, scopes, lifetime, and role ceiling before dispatch.
    [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1) · [Keycloak 26.8.2 evidence](docs/evidence/keycloak-26.8.2.md)
-4. **Admin operation.** A private gateway constrains the method, path, and query.
-   Keycloak enforces backend permissions. MCP projects read results and
-   constructs the only allowed write, a locale change for a disabled fixture
-   account. [Delegated credential and route boundaries](docs/MCP-DELEGATION.md#credential-and-route-boundaries)
+4. **Admin operation.** A private gateway constrains the method, path, and
+   query for reads. The only allowed write, a locale change for a disabled
+   fixture account, travels as one envelope: the gateway verifies the operator
+   approval, spends it once, and constructs the upstream request itself.
+   Signing and writing stay disabled unless gateway and signer share fresh
+   clock-sync evidence. Keycloak enforces backend permissions.
+   [Delegated credential and route boundaries](docs/MCP-DELEGATION.md#credential-and-route-boundaries)
 
 The architecture decisions explain why the demo uses Cedar, SPIRE, one requester
 per capability, single-use approvals, and a private Admin gateway.
@@ -60,7 +64,9 @@ retention, and multi-host operation remain open.
 
 ## Quickstart
 
-From the repository root, use Docker Compose v2 and a free loopback port.
+From the repository root, use Docker Compose v2 or later and a free loopback
+port. These commands install a fresh project; an existing delegated
+installation is upgraded separately, below.
 
 ```sh
 KC_MCP_DEMO_PORT=49448 docker compose -p keycloak-mcp-delegated \
@@ -70,11 +76,37 @@ KC_MCP_DEMO_PORT=49448 docker compose -p keycloak-mcp-delegated \
   up --build -d --wait
 ```
 
-The installer generates fixture credentials. Export the demo CA, sign in as
-helpdesk, and select `keycloak.users.read` to try an allowed read at
-`https://localhost:49448/mcp`. Realm administrators can also select client
-reads and the fixture locale write. With no selected scopes, desktop discovery
-is empty. [Run the delegated demo](docs/MCP-DELEGATION.md) · [Desktop sign-in and scopes](docs/MCP-INTERACTIVE.md)
+The installer generates fixture credentials and binds them to this project.
+
+**Desktop path (browser and Codex).** Trust the generated demo CA in the
+browser, sign in as helpdesk, and select `keycloak.users.read` to try an
+allowed read at `https://localhost:49448/mcp`. Realm administrators can also
+select client reads and the fixture locale write. With no selected scopes,
+desktop discovery is empty. [Desktop sign-in and scopes](docs/MCP-INTERACTIVE.md)
+
+**Scripted verification.** The automated verifier drives the same profile end
+to end — this is the check CI runs on every pull request — with no browser or
+Codex setup:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r mcp/requirements.txt
+.venv/bin/python scripts/verify-delegation.py --project keycloak-mcp-delegated --port 49448
+```
+
+The delegated guide documents the full flow, including the operator-approved
+fixture write: [Run the delegated demo](docs/MCP-DELEGATION.md).
+
+**Existing installations.** An installation at edge configuration revision 3
+must complete the offline [revision 3 → 4 migration](docs/runbooks/migrate-approval-gateway.md)
+before it serves again; the upgraded image refuses to migrate it in place.
+
+**Clock gating.** The gateway measures its clock offset against an independent
+HTTPS time source (default `https://www.google.com/generate_204`) and shares
+the evidence with the approval signer. Missing, stale or skewed evidence
+disables signing and writing on both sides. Override the source with
+`KC_MCP_CLOCK_SOURCE_URL` on the gateway and the signer; both must use the
+same URL.
 
 ## Runbooks and reference
 
@@ -83,6 +115,7 @@ is empty. [Run the delegated demo](docs/MCP-DELEGATION.md) · [Desktop sign-in a
 | Verify workload authentication with an inventory read | [Headless profile](docs/DOCKER.md) |
 | Try user grants with Admin dispatch disabled | [Interactive profile](docs/MCP-INTERACTIVE.md) |
 | Start, stop, back up, or inspect the fixture | [Operations](docs/OPERATIONS.md) |
+| Upgrade a delegated installation to the approved-write gateway | [Migration runbook](docs/runbooks/migrate-approval-gateway.md) |
 | Work on the server or run verification | [Server reference](docs/MCP-SERVER.md) · [Contributing](CONTRIBUTING.md) |
 | Review the protocol findings and implementation | [Evidence index](docs/evidence/README.md) |
 | Review the historical Podman and dynamic CIMD research | [Protected archive](https://github.com/gaelnite/keycloak-mcp-security-demo/tree/archive/legacy-podman-26.8.1) |

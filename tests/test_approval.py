@@ -96,7 +96,8 @@ class _VerifierCase(unittest.TestCase):
         self.private, self.public = _keypair()
         self.clock = _FakeClock()
         self.verifier = ApprovalVerifier(
-            self.public, issuer=ISS, audience=AUD, max_ttl=900, clock=self.clock
+            self.public, issuer=ISS, audience=AUD, max_ttl=900, clock=self.clock,
+            jti_store=JtiStore(clock=self.clock),
         )
 
     def verify(self, token, *, tool=TOOL, action=ACTION, target=TARGET):
@@ -105,11 +106,56 @@ class _VerifierCase(unittest.TestCase):
 
 
 class ApprovalSingleUseTests(_VerifierCase):
+    def test_a_verifier_without_a_store_cannot_consume(self) -> None:
+        # Consumption is the gateway's durable job: a verifier built without a
+        # store must refuse the consuming contract instead of silently
+        # fabricating an in-process registry that cannot survive a restart.
+        pure = ApprovalVerifier(self.public, issuer=ISS, audience=AUD, max_ttl=900, clock=self.clock)
+        with self.assertRaises(ApprovalError) as raised:
+            pure.verify(_token(self.private), tool=TOOL, action=ACTION, target=TARGET,
+                        subject="fixture-operator", realm="lab", locale="de")
+        self.assertIn("pure verification", str(raised.exception))
+
     def test_concrete_approval_passes_once(self) -> None:
         facts = self.verify(_token(self.private))
         self.assertTrue(facts.verified)
         self.assertEqual(facts.tool, TOOL)
         self.assertTrue(250 <= facts.expires_in <= 300)
+
+    def test_verify_claims_is_pure_and_never_consumes(self) -> None:
+        # The gateway-side contract: claims verification returns the typed, bounded
+        # facts without touching the replay store, so a denial downstream consumes
+        # nothing and the same proof can be presented again after a fix.
+        token = _token(self.private, jti="pure-1")
+        first = self.verifier.verify_claims(
+            token, tool=TOOL, action=ACTION, target=TARGET,
+            subject="fixture-operator", realm="lab", locale="de",
+        )
+        second = self.verifier.verify_claims(
+            token, tool=TOOL, action=ACTION, target=TARGET,
+            subject="fixture-operator", realm="lab", locale="de",
+        )
+        self.assertEqual(first.jti, second.jti)
+        self.assertEqual(first.jti, "pure-1")
+        self.assertIsInstance(first.expires_at, float)
+        self.assertEqual(first.to_pep(), {"verified": True, "tool": TOOL, "expiresIn": first.expires_in})
+        # Replay metadata never reaches the Cedar facts.
+        self.assertNotIn("jti", first.to_pep())
+        self.assertNotIn("expiresAt", first.to_pep())
+        # The consuming form still spends the id exactly once.
+        self.assertTrue(self.verify(token).verified)
+        with self.assertRaises(ApprovalError) as ctx:
+            self.verify(token)
+        self.assertIn("already been used", str(ctx.exception))
+
+    def test_unusable_jti_is_rejected_as_bounded(self) -> None:
+        for jti in ("", "x" * 129, "jti\nwith-control"):
+            token = _token(self.private, jti=jti)
+            with self.subTest(jti=len(jti)), self.assertRaises(ApprovalError):
+                self.verifier.verify_claims(
+                    token, tool=TOOL, action=ACTION, target=TARGET,
+                    subject="fixture-operator", realm="lab", locale="de",
+                )
 
     def test_replay_of_same_jti_is_denied(self) -> None:
         token = _token(self.private)
@@ -310,10 +356,11 @@ class _RecordingAuditPep:
         self.authorizations = []
         self.rejections = []
         self.audit_error: OSError | None = None
+        self.decision = decision
 
     def authorize(self, *args, **kwargs):
         self.authorizations.append(kwargs)
-        return Decision("deny", reasons=("test-deny",))
+        return self.decision or Decision("deny", reasons=("test-deny",))
 
     async def authorize_async(self, *args, **kwargs):
         return self.authorize(*args, **kwargs)
@@ -328,14 +375,28 @@ class _RecordingAuditPep:
 
 
 @unittest.skipUnless(HAVE_MCP, "the MCP SDK is required for server wiring tests")
+class _RecordingDelegation:
+    """Captures what the delegated dispatch receives after Cedar allowed the call."""
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    async def dispatch(self, spec, caller, inbound, *, approval="", **arguments):
+        self.calls.append({"tool": spec.name, "approval": approval, "arguments": arguments})
+        return {"updated": True, "user_id": TARGET, "locale": arguments["locale"]}
+
+
+@unittest.skipUnless(HAVE_MCP, "the MCP SDK is required for server wiring tests")
 class ServerApprovalWiringTests(unittest.TestCase):
     @unittest.skipUnless(HAVE_CRYPTO, "PyJWT + cryptography required (server venv)")
     def setUp(self) -> None:
         self._old_runtime = server._RUNTIME
+        self._old_runtime_delegation = None
         self.private, self.public = _keypair()
         self.clock = _FakeClock()
         verifier = ApprovalVerifier(self.public, issuer=ISS, audience=AUD, max_ttl=900,
                                     clock=self.clock)
+        self._verifier = verifier
         base = server.ServerConfig.from_env(
             {
                 "KC_ISSUER": "https://kc.lab.local:8443/realms/lab",
@@ -344,6 +405,7 @@ class ServerApprovalWiringTests(unittest.TestCase):
                 "KC_ALLOWED_CLIENT_IDS": "https://cimd.lab.local:8444/client-metadata.json",
             }
         )
+        self._config = base
         config = dataclasses.replace(base, approval=verifier, writes_enabled=True)
         self.pep = _RecordingAuditPep()
         server._RUNTIME = server.Runtime(config=config, pep=self.pep, admin=None)
@@ -386,12 +448,34 @@ class ServerApprovalWiringTests(unittest.TestCase):
         self.assertIn("Cedar denied", first["error"])
         self.assertEqual(len(self.pep.authorizations), 1)
         self.assertEqual(self.pep.rejections, [])
-        replay = self.call(token)
-        self.assertIn("already been used", replay["error"])
-        self.assertEqual(len(self.pep.authorizations), 1)  # Cedar not consulted twice
-        self.assertEqual(self.pep.rejections[-1]["reason"], "approval_rejected")
-        # SEC-04: the rejection must be traceable to the exact single-use approval.
-        self.assertEqual(self.pep.rejections[-1]["jti"], "jti-1")
+        # Consumption belongs to the gateway: a Cedar denial spends nothing, so
+        # the same proof reaches Cedar again instead of being rejected as replay.
+        second = self.call(token)
+        self.assertIn("Cedar denied", second["error"])
+        self.assertEqual(len(self.pep.authorizations), 2)
+        self.assertEqual(self.pep.rejections, [])
+
+    def test_cedar_allow_hands_the_proof_to_the_delegated_write(self) -> None:
+        delegation = _RecordingDelegation()
+        pep = _RecordingAuditPep(decision=Decision("allow"))
+        config = dataclasses.replace(self._config, approval=self._verifier, writes_enabled=True)
+        self._old_runtime_delegation = server._RUNTIME.delegation
+        server._RUNTIME = server.Runtime(config=config, pep=pep, admin=None, delegation=delegation)
+        server._STDIO_TOKEN = "fixture-inbound-token"
+        try:
+            token = self.token()
+            result = self.call(token)
+            self.assertEqual(result, {"updated": True, "user_id": TARGET, "locale": "de"})
+            self.assertEqual(len(delegation.calls), 1)
+            # The proof travels only after Cedar allowed the write, verbatim.
+            self.assertEqual(delegation.calls[0]["approval"], token)
+            self.assertEqual(delegation.calls[0]["arguments"]["locale"], "de")
+            # MCP itself consumed nothing: the gateway spends the id atomically.
+            # The server-side verifier holds no consumption store at all.
+            self.assertIsNone(self._verifier.jti_store)
+        finally:
+            server._RUNTIME.delegation = self._old_runtime_delegation
+            server._STDIO_TOKEN = None
 
     def test_wildcard_denied_and_audited(self) -> None:
         result = self.call(self.token(target="*", jti="jti-wild"))

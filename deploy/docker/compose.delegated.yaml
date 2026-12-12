@@ -7,19 +7,24 @@ services:
       - approval-state:/install/approval-state
       - delegate:/install/delegate
       - relay-config:/install/relay
+      - gateway-state:/install/gateway-state
+      - approval-pub:/install/approval-pub
+      - gateway-socket:/install/gateway-socket
+      - clock-evidence:/install/clock-evidence
 
-  # The private Admin gateway's authorization check.  It answers one question per
-  # request — may this bearer perform exactly this method, path and query? — and it
-  # answers it outside the MCP process it constrains.  It shares the edge's network
-  # namespace so nginx reaches it on loopback and nothing else can: delegated MCP
-  # now lives in its own namespace behind the relay, so the process under the
-  # check cannot even open the socket it answers on.  It receives no Workload API
-  # socket, no SPIRE executable and no delegate volume: it can verify a token
-  # Keycloak signed, and cannot ask for one.
+  # The approved-write gateway: the loopback read checker plus the one component
+  # that constructs the upstream Keycloak locale write.  It shares the edge's network
+  # namespace so nginx reaches the checker on loopback and nothing else can, and it
+  # reaches the write socket through a directory shared read-only with the edge.  It
+  # receives no Workload API socket, no SPIRE executable and no delegate volume: it
+  # can verify a token Keycloak signed and verify an operator approval, and cannot
+  # ask for a token.  Its state (replay, attempts, rate buckets) is a private volume
+  # writable by this service alone; its public key is a dedicated read-only mount.
   admin-gateway:
     image: ${COMPOSE_PROJECT_NAME}-mcp
     pull_policy: never
     user: "10005:10005"
+    group_add: ["10006"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -39,19 +44,32 @@ services:
       KC_MCP_INTERACTIVE_CLIENT_IDS: https://chatgpt.com/oauth/codex/client.json
       KC_MCP_DELEGATED_ADMIN_URL: https://localhost:8801
       KC_MCP_DELEGATED_CA_FILE: /trust/edge-ca.pem
+      KC_MCP_GATEWAY_WRITE_SOCKET: /run/gateway-socket/write.sock
+      KC_MCP_GATEWAY_STATE_DB: /gateway-state/gateway.sqlite3
+      KC_MCP_GATEWAY_KEYCLOAK_ORIGIN: http://keycloak:8080
+      KC_MCP_GATEWAY_SOCKET_GID: "10006"
+      KC_MCP_APPROVAL_PUBLIC_KEY_FILE: /approval-key/approval.pub
+      KC_MCP_APPROVAL_AUDIENCE: https://localhost:${KC_MCP_DEMO_PORT:-49443}/mcp
+      KC_MCP_APPROVAL_MAX_TTL: "90"
+      KC_MCP_CLOCK_EVIDENCE_FILE: /clock/evidence.json
+      KC_MCP_CLOCK_SOURCE_URL: ${KC_MCP_CLOCK_SOURCE_URL:-https://www.google.com/generate_204}
       PYTHONDONTWRITEBYTECODE: "1"
     volumes:
       - edge-trust:/trust:ro
+      - approval-pub:/approval-key:ro
+      - gateway-state:/gateway-state
+      - gateway-socket:/run/gateway-socket
+      - clock-evidence:/clock
     tmpfs: [/tmp]
     healthcheck:
-      # A live checker that denies an unadorned request: the probe asks the same
-      # question the gateway would, and 403 is the only acceptable answer.
-      # The port matches ADMIN_CHECK_PORT in mcp/delegation.py, which bootstrap also
-      # injects into the nginx listener; tests/test_admin_gateway.py pins them together.
-      test: [CMD-SHELL, 'test "$$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:8802/__delegated_admin_check)" = 403']
+      # Readiness is the whole gateway: socket bound, store valid, clock evidence
+      # fresh, protocol version reported. The port matches ADMIN_CHECK_PORT in
+      # mcp/delegation.py, which bootstrap also injects into the nginx listener;
+      # tests/test_admin_gateway.py pins them together.
+      test: [CMD-SHELL, 'test "$$(curl -s -o /dev/null -w "%{http_code}" --max-time 4 http://127.0.0.1:8802/__gateway_readiness)" = 200']
       interval: 3s
-      timeout: 3s
-      retries: 30
+      timeout: 5s
+      retries: 40
 
   register:
     environment:
@@ -61,10 +79,16 @@ services:
 
   # The edge is the trusted side of the boundary: it reaches the raw Keycloak
   # upstream on the identity network, hosts the private Admin TLS listener on its
-  # application face, and consults the checker over its own loopback. Only the
-  # MCP relay shares the internal application network, so the private listener is
-  # unreachable from the frontend, the host, or anything MCP can route to.
+  # application face, consults the checker over its own loopback, and forwards the
+  # approved-write envelope to the gateway's Unix socket. Only the MCP relay shares
+  # the internal application network, so the private listener and the write socket
+  # are unreachable from the frontend, the host, or anything MCP can route to. The
+  # socket directory is mounted read-only and group 10006 lets the nginx worker
+  # connect to the socket without being able to create or remove anything in it.
   edge:
+    group_add: ["10006"]
+    volumes:
+      - gateway-socket:/run/gateway-socket:ro
     networks:
       frontend:
       identity:
@@ -108,8 +132,10 @@ services:
   # The delegated MCP runs in its own network namespace, joined through the relay.
   # It keeps the localhost URLs — the relay preserves them byte for byte — but it
   # can no longer see the edge loopback where the checker answers, the raw
-  # Keycloak upstream on the identity network, or any listener the relay does not
-  # explicitly forward.
+  # Keycloak upstream on the identity network, the gateway's write socket, or any
+  # listener the relay does not explicitly forward. Its approval verifier holds
+  # only the public key: replay consumption is the gateway's durable job, so no
+  # replay database is mounted here; the decisions log stays on its own volume.
   mcp:
     user: "10003:10001"
     network_mode: service:mcp-relay
@@ -132,7 +158,6 @@ services:
       KC_MCP_APPROVAL_PUBLIC_KEY_FILE: /delegate/approval.pub
       KC_MCP_APPROVAL_AUDIENCE: https://localhost:${KC_MCP_DEMO_PORT:-49443}/mcp
       KC_MCP_APPROVAL_MAX_TTL: "90"
-      KC_MCP_APPROVAL_REPLAY_DB: /approvals/used.sqlite3
       KC_MCP_AUDIT_LOG: /approvals/decisions.jsonl
     volumes:
       - delegate:/delegate:ro
@@ -153,8 +178,43 @@ services:
       driver: none
     environment:
       DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
+      KC_MCP_CLOCK_EVIDENCE_FILE: /clock/evidence.json
+      KC_MCP_CLOCK_SOURCE_URL: ${KC_MCP_CLOCK_SOURCE_URL:-https://www.google.com/generate_204}
     volumes:
       - approval-operator:/operator:ro
+      - clock-evidence:/clock:ro
+
+  # The offline revision 3→4 migrator: one-shot, no network, root for volume
+  # staging only. It runs while the installation is stopped, under its own lock,
+  # after the matched backup; scripts/migrate-approval-gateway.py orchestrates it.
+  migrator:
+    image: ${COMPOSE_PROJECT_NAME}-demo-tools
+    pull_policy: never
+    profiles: [migration]
+    user: "0:0"
+    read_only: true
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [no-new-privileges:true]
+    network_mode: none
+    restart: "no"
+    entrypoint: [python, /opt/demo/migrate.py]
+    environment:
+      DEMO_PROFILE: delegated
+      DEMO_PORT: ${KC_MCP_DEMO_PORT:-49443}
+    volumes:
+      - installation:/install/state
+      - edge-config:/install/edge
+      - relay-config:/install/relay
+      - edge-trust:/install/trust:ro
+      - approval-state:/install/approval-state:ro
+      - approval-operator:/install/approval-operator:ro
+      - delegate:/install/delegate:ro
+      - gateway-state:/install/gateway-state
+      - approval-pub:/install/approval-pub
+      - gateway-socket:/install/gateway-socket
+      - clock-evidence:/install/clock-evidence
+      - keycloak-config:/install/keycloak-config:ro
+    tmpfs: [/tmp]
 
   delegation-probe:
     image: ${COMPOSE_PROJECT_NAME}-demo-tools
@@ -178,8 +238,12 @@ services:
 volumes:
   approval-operator:
   approval-state:
+  approval-pub:
   delegate:
   relay-config:
+  gateway-state:
+  gateway-socket:
+  clock-evidence:
 
 networks:
   # Internal: no host publishing, no outbound; edge and the MCP relay are the only

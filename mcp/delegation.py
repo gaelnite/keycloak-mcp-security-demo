@@ -19,6 +19,7 @@ import httpx
 import jwt
 
 from auth import JwksCache, KeycloakAuthConfig, KeycloakTokenVerifier, TokenClaims, TokenError
+from identities import oidc_entity_id
 from tool_registry import CLIENTS_READ, LOCALE_FIXTURE_ID, LOCALES, USER_LOCALE, USERS_READ, Capability, ToolSpec
 
 ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-spiffe"
@@ -33,6 +34,17 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 # mcp/admin_gateway.py in its own container, never by the MCP process it constrains.
 ADMIN_CHECK_PATH = "/__delegated_admin_check"
 ADMIN_CHECK_PORT = 8802
+# The one private wire contract for an approved locale write.  The gateway is the only
+# component that constructs the upstream Keycloak request; this envelope carries the
+# exchanged bearer, the signed proof and the locale, and nothing a caller could steer.
+ADMIN_WRITE_PATH = "/__approved_locale_write"
+# Every gateway response on the write route carries its protocol version; MCP fails
+# closed on a missing or mismatched version, so an old or foreign listener can never
+# be mistaken for an approved-write endpoint.
+GATEWAY_PROTOCOL_VERSION = 2
+PROTOCOL_HEADER = "x-kc-mcp-gateway-protocol"
+ADMIN_READY_PATH = "/__gateway_readiness"
+ATTEMPT_HEADER = "x-kc-mcp-gateway-attempt"
 # A process holding any of these can obtain a JWT-SVID and therefore request an
 # exchange.  The checker must not, so `for_gateway` refuses them outright.
 WORKLOAD_ENV = ("KC_MCP_SPIFFE_TRUST_DOMAIN", "KC_MCP_SPIFFE_WORKLOAD_SOCKET", "KC_MCP_SPIFFE_EXECUTABLE")
@@ -187,6 +199,24 @@ class AdminOperation:
     body: Mapping[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class DelegatedIdentity:
+    """The small identity an exchanged Admin token verifiably carries.
+
+    The issuer is the realm that signed it; the subject is the human behind the
+    exchange (Keycloak's delegated-subject mapper puts the inbound user's subject
+    here).  Deriving the `oidc:` entity id from this pair reproduces exactly the
+    subject an approval was signed against — see `identities.oidc_entity_id`.
+    """
+
+    issuer: str
+    subject: str
+
+    @property
+    def actor_id(self) -> str:
+        return oidc_entity_id(self.issuer, self.subject)
+
+
 def _uuid(value: str) -> str:
     try:
         if str(UUID(value)) == value:
@@ -216,7 +246,9 @@ def operation_for(spec: ToolSpec, *, user_id: str = "", client_id: str = "", sea
     if spec.name == "set_user_locale" and spec.capability == USER_LOCALE:
         if user_id != LOCALE_FIXTURE_ID or locale not in LOCALES:
             raise DelegationError("Only the demo locale fixture and its supported locales can be updated")
-        return AdminOperation("PUT", f"/users/{LOCALE_FIXTURE_ID}", body={"attributes": {"locale": [locale]}})
+        # The write no longer rides the Admin route grammar: the gateway exposes one
+        # exact envelope endpoint and constructs the upstream PUT itself.
+        return AdminOperation("POST", ADMIN_WRITE_PATH)
     raise DelegationError("The tool has no delegated Admin operation")
 
 
@@ -238,6 +270,14 @@ def _collection_query(query: str, capability: Capability) -> bool:
 
 
 def gateway_capability(admin_path: str, method: str, path: str, query: str = "") -> Capability | None:
+    """The read-only route enumeration the private gateway enforces.
+
+    Exactly three GET shapes exist — the clients collection, the users collection and
+    one UUID user — each still bound to its collection-query grammar.  Every other
+    method and path, including an implicit HEAD on a GET route, resolves to None and
+    is therefore denied.  The former PUT user-locale rule is gone: approved writes go
+    through the separate ADMIN_WRITE_PATH contract, which this checker never serves.
+    """
     if method == "GET":
         if path == admin_path + "/clients":
             return CLIENTS_READ if _collection_query(query, CLIENTS_READ) else None
@@ -250,8 +290,6 @@ def gateway_capability(admin_path: str, method: str, path: str, query: str = "")
             except DelegationError:
                 return None
             return USERS_READ if not query else None
-    if method == "PUT" and path == admin_path + f"/users/{LOCALE_FIXTURE_ID}" and not query:
-        return USER_LOCALE
     return None
 
 
@@ -297,7 +335,9 @@ class DelegatedAdmin:
         except (httpx.HTTPError, ValueError) as exc:
             raise DelegationError("Keycloak did not return a usable delegated response") from exc
 
-    async def verify_token(self, token: str, capability: Capability, *, caller: TokenClaims | None = None) -> None:
+    async def verify_token(
+        self, token: str, capability: Capability, *, caller: TokenClaims | None = None
+    ) -> DelegatedIdentity:
         config = self.config
         try:
             data = await self.verifier.decode_token(token, audience=config.admin_audience, leeway=0)
@@ -324,6 +364,7 @@ class DelegatedAdmin:
             or any(role != capability.admin_role for role in admin_roles.get("roles", []))
         ):
             raise DelegationError("The delegated token exposes roles outside its ceiling")
+        return DelegatedIdentity(issuer=str(data["iss"]), subject=str(data["sub"]))
 
     async def exchange(self, capability: Capability, caller: TokenClaims, inbound: str) -> str:
         config = self.config
@@ -350,17 +391,21 @@ class DelegatedAdmin:
         await self.verify_token(token, capability, caller=caller)
         return token
 
-    async def dispatch(self, spec: ToolSpec, caller: TokenClaims, inbound: str, **arguments: Any) -> Any:
+    async def dispatch(self, spec: ToolSpec, caller: TokenClaims, inbound: str, *, approval: str = "", **arguments: Any) -> Any:
         capability = spec.capability
         operation = operation_for(spec, **arguments)
+        if operation.method == "POST" and operation.path == ADMIN_WRITE_PATH:
+            if not approval:
+                raise DelegationError("An operator approval is required for the locale write")
+            await self._require_write_gateway()
+            token = await self.exchange(capability, caller, inbound)
+            return await self._approved_locale_write(token, approval=approval, locale=arguments["locale"])
         token = await self.exchange(capability, caller, inbound)
         response = await self._json(
             operation.method, self.config.private_origin + self.config.admin_path + operation.path,
-            status=204 if operation.method == "PUT" else 200, params=operation.query, json=operation.body,
+            status=200, params=operation.query,
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
-        if operation.method == "PUT":
-            return {"updated": True, "user_id": LOCALE_FIXTURE_ID, "locale": arguments["locale"]}
         if spec.name == "get_user":
             return _project(response, capability)
         if not isinstance(response, list):
@@ -373,6 +418,135 @@ class DelegatedAdmin:
             return exact[0]
         return results
 
+    async def _require_write_gateway(self) -> None:
+        """Check the protocol over the pinned private TLS connection before exchanging a write token."""
+        try:
+            async with asyncio.timeout(5), self._http.stream(
+                "GET", self.config.private_origin + ADMIN_READY_PATH
+            ) as response:
+                if response.status_code not in (200, 503):
+                    raise DelegationError("The private gateway did not report a compatible write protocol")
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 1024:
+                        raise DelegationError("The private gateway readiness report was oversized")
+                report = json.loads(body)
+                ready = response.status_code == 200
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise DelegationError("The private gateway readiness check failed before dispatch") from exc
+        if not isinstance(report, dict) or report.get("protocol") != GATEWAY_PROTOCOL_VERSION:
+            raise DelegationError("The private gateway did not report a compatible write protocol")
+        if report.get("clock") is not True:
+            raise DelegationError("The gateway could not establish fresh clock-sync evidence; writes are disabled")
+        if report.get("store") is not True:
+            raise DelegationError("The gateway replay store is unavailable; the write was not dispatched")
+        if not ready or report.get("socket") is not True:
+            raise DelegationError("The private gateway is not ready for an approved write")
+
+    async def _approved_locale_write(self, token: str, *, approval: str, locale: str) -> dict[str, Any]:
+        """Send the one approved-write envelope; the gateway builds the upstream PUT.
+
+        The proof travels in its own header and the body stays empty: nothing here
+        names a target, an upstream URL or a write document, because the gateway
+        reconstructs all of it from verified claims and its own configuration.  A
+        response that never arrives intact leaves the outcome unknown — it is never
+        resubmitted automatically at any layer.
+        """
+        if not approval:
+            raise DelegationError("An operator approval is required for the locale write")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-Operator-Approval": approval,
+            "X-Approved-Locale": locale,
+            "Accept": "application/json",
+        }
+        try:
+            async with self._http.stream(
+                "POST",
+                self.config.private_origin + ADMIN_WRITE_PATH,
+                headers=headers,
+                content=b"",
+                # The gateway may spend up to its own bounded upstream budget on
+                # the write; give it room so a slow-but-successful write is never
+                # mistaken for a lost response.
+                timeout=httpx.Timeout(25.0, connect=5.0),
+            ) as response:
+                status = response.status_code
+                protocol = response.headers.get(PROTOCOL_HEADER)
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 4096:
+                        raise DelegationError("The gateway write response exceeded the size limit")
+        except httpx.ConnectError as exc:
+            raise DelegationError("The private gateway is unreachable for the approved write") from exc
+        except httpx.HTTPError as exc:
+            # The request was sent and the answer never arrived intact: the write may
+            # have been applied.  Surface unknown; never retry.
+            raise DelegationError(
+                "the locale write outcome is unknown; an operator must reconcile the gateway attempt before any further write"
+            ) from exc
+        if status == 200:
+            if protocol != str(GATEWAY_PROTOCOL_VERSION):
+                raise DelegationError(
+                    "the private gateway did not identify a compatible write protocol; the locale write outcome is unknown"
+                )
+            return {"updated": True, "user_id": LOCALE_FIXTURE_ID, "locale": locale}
+        raise DelegationError(_gateway_denial_message(status, bytes(body)))
+
     async def aclose(self) -> None:
         await self._http.aclose()
         await self.verifier.aclose()
+
+
+# The gateway answers a denial with a bounded JSON body carrying one reason token;
+# the token maps to a fixed operator-facing message and nothing from the body is
+# echoed, so no credential, proof or upstream detail can travel through an error.
+_GATEWAY_DENIALS: dict[int, dict[str, str]] = {
+    400: {
+        "malformed_request": "the gateway rejected the write request as malformed",
+        "unsupported_locale": "the gateway does not support this locale",
+    },
+    403: {
+        "bearer_rejected": "the gateway could not verify the delegated Admin token for this write",
+        "approval_rejected": "the gateway could not independently verify the operator approval for this actor",
+        "approval_expired": "the operator approval expired before the gateway could consume it",
+    },
+    409: {
+        "approval_replayed": "the approval token has already been used; request a new approval",
+        "unresolved_attempt": "an unresolved gateway write attempt blocks further locale writes; an operator must reconcile it first",
+    },
+    429: {"rate_limited": "the gateway rate limit for this actor was exceeded; the approval was not consumed"},
+    502: {"upstream_rejected": "Keycloak refused the approved locale write; the attempt is recorded as rejected"},
+    503: {
+        "clock_unavailable": "the gateway could not establish fresh clock-sync evidence; writes are disabled",
+        "store_unavailable": "the gateway replay store is unavailable; the write was not dispatched",
+    },
+    504: {"upstream_unknown": "the locale write outcome is unknown; an operator must reconcile the gateway attempt before any further write"},
+    500: {"gateway_error": "the gateway failed while recording the attempt; the locale write outcome is unknown"},
+}
+
+
+def _gateway_denial_message(status: int, body: bytes) -> str:
+    reasons = _GATEWAY_DENIALS.get(status)
+    token = ""
+    try:
+        document = json.loads(body)
+        if isinstance(document, dict) and isinstance(document.get("error"), str):
+            token = document["error"]
+    except ValueError:
+        pass
+    if reasons and token in reasons:
+        return reasons[token]
+    if status in (500, 502, 504):
+        # A server-side answer without the gateway's own reason token — a reset
+        # connection, a proxy failure, a foreign responder — cannot establish
+        # whether the write was applied. Surface unknown; never retry.
+        return (
+            "the private gateway's answer was indeterminate; the locale write outcome is unknown; "
+            "an operator must reconcile the gateway attempt before any further write"
+        )
+    if status in _GATEWAY_DENIALS:
+        return "the private gateway denied the approved write"
+    return f"the private gateway refused the approved write (HTTP {status})"

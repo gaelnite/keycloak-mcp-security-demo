@@ -6,8 +6,13 @@ against a public key. The PEP receives only the derived facts
 (`approvalVerified`, `approvalTool`); the token itself never reaches Cedar,
 audit records or logs.
 
-Delegated locale approvals bind the actor, realm and locale. The verifier
-consumes the unique approval ID in a durable SQLite store before dispatch.
+Delegated locale approvals bind the actor, realm and locale. Verification is
+split in two: `verify_claims()` validates the signature and every binding and
+returns the typed, bounded facts without touching any replay store, so a denial
+anywhere downstream (including Cedar) consumes nothing; `verify()` keeps the
+consume-on-verify contract for callers that perform the write themselves. In
+the delegated topology the gateway consumes the id atomically with the durable
+write attempt, never before Cedar has allowed the call.
 Each approval identifies one concrete target and permits one attempt.
 """
 
@@ -106,6 +111,29 @@ class ApprovalFacts:
         return {"verified": self.verified, "tool": self.tool, "expiresIn": self.expires_in}
 
 
+# The jti is a public single-use id; bound its length so a hostile signature can
+# never park an unbounded string in a replay store, an audit record or an error.
+MAX_JTI_LENGTH = 128
+
+
+@dataclass(frozen=True)
+class VerifiedApproval:
+    """The validated claims of one approval, before any replay metadata is consumed.
+
+    `jti` and `expires_at` are replay bookkeeping and must stay out of the Cedar
+    facts (`to_pep()`); they are typed, bounded and nonempty so a store or an
+    audit record can rely on them.
+    """
+
+    jti: str
+    tool: str
+    expires_at: float
+    expires_in: int
+
+    def to_pep(self) -> dict[str, Any]:
+        return {"verified": True, "tool": self.tool, "expiresIn": self.expires_in}
+
+
 class ApprovalVerifier:
     def __init__(
         self,
@@ -122,7 +150,10 @@ class ApprovalVerifier:
         self.audience = audience
         self.max_ttl = int(max_ttl)
         self._clock = clock
-        self.jti_store = jti_store if jti_store is not None else JtiStore(clock=clock)
+        # No fallback store: a verifier built without one performs pure
+        # verification only. Consumption is the gateway's durable job, and an
+        # accidental in-process registry here would hide double spends.
+        self.jti_store = jti_store
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ApprovalVerifier | None:
@@ -163,6 +194,38 @@ class ApprovalVerifier:
         realm: str,
         locale: str,
     ) -> ApprovalFacts:
+        """Verify and consume: the pre-gateway contract for callers that dispatch immediately."""
+        approval = self.verify_claims(
+            token, tool=tool, action=action, target=target, subject=subject, realm=realm, locale=locale
+        )
+        if self.jti_store is None:
+            raise ApprovalError(
+                "this verifier performs pure verification only; consumption belongs to the gateway",
+                jti=approval.jti,
+            )
+        if not self.jti_store.consume(approval.jti, approval.expires_at):
+            raise ApprovalError(
+                "the approval token has already been used; request a new approval", jti=approval.jti
+            )
+        return ApprovalFacts(verified=True, tool=approval.tool, expires_in=approval.expires_in)
+
+    def verify_claims(
+        self,
+        token: str,
+        *,
+        tool: str,
+        action: str,
+        target: str,
+        subject: str,
+        realm: str,
+        locale: str,
+    ) -> VerifiedApproval:
+        """Pure claims verification: signature, bindings and lifetime, consuming nothing.
+
+        The caller decides when (and whether) the id becomes spent. A rejection
+        anywhere in here — including one raised after Cedar — therefore leaves the
+        approval replayable, which is what lets a denied call consume zero ids.
+        """
         if not isinstance(token, str) or len(token) > 4096 or token.count(".") != 2:
             raise ApprovalError(
                 "the approval must be a signed token from the operator"
@@ -185,6 +248,8 @@ class ApprovalVerifier:
         except jwt.PyJWTError as exc:
             raise ApprovalError("the approval token is invalid or expired") from exc
         jti = str(claims["jti"])
+        if not jti or len(jti) > MAX_JTI_LENGTH or any(ord(character) < 32 or ord(character) == 127 for character in jti):
+            raise ApprovalError("the approval token carries an unusable id", jti=jti[:MAX_JTI_LENGTH])
         now = self._clock()
         issued, expires = claims["iat"], claims["exp"]
         if (
@@ -223,8 +288,9 @@ class ApprovalVerifier:
             or claims.get("aud") != self.audience
         ):
             raise ApprovalError("The approval is bound to a different user, realm or locale", jti=jti)
-        if not self.jti_store.consume(jti, expires):
-            raise ApprovalError(
-                "the approval token has already been used; request a new approval", jti=jti
-            )
-        return ApprovalFacts(verified=True, tool=str(claims["tool"]), expires_in=int(expires - now))
+        return VerifiedApproval(
+            jti=jti,
+            tool=str(claims["tool"]),
+            expires_at=float(expires),
+            expires_in=int(expires - now),
+        )

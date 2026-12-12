@@ -39,6 +39,10 @@ one-time operator-signed approval. The [profile guides](../MCP-INTERACTIVE.md) a
    original HTTP method and constrained route before forwarding to Keycloak. MCP constructs the locale
    update body from the approved fixture ID and locale.
 
+*Superseded in part (revision 4):* step 4's last sentence describes the pre-revision-4 path. The current
+gateway constructs the approved locale update itself from the envelope's verified claims, and MCP sends
+only the envelope. See [the delegation guide](../MCP-DELEGATION.md).
+
 Docker administrators and access to the project's named volumes are inside this single-host demo's trust
 boundary. The headless, interactive, and delegated profiles are isolated Compose installations; do not
 reuse volumes across profiles or HTTPS origins.
