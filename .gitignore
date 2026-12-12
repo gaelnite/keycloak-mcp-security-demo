@@ -7,7 +7,6 @@ __pycache__/
 .pytest_cache/
 
 # GitNexus code-intelligence index — machine-local, schema-bearing and large.
-# Never commit: this repository is public.
 .gitnexus/
 
 # Secrets and generated credentials
@@ -39,3 +38,6 @@ terraform/crash.log
 *.tfvars.json
 *.tfplan
 *.retry
+
+# Task plans
+docs/plans/
