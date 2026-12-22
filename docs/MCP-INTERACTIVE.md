@@ -75,7 +75,7 @@ tool grant. Session idle and maximum lifetimes are five and 15 minutes.
 
 ## Verification and protocol scope
 
-`desktop-check` exercises the interactive Keycloak **26.8.2** profile over the
+`desktop-check` exercises the interactive Keycloak **26.8.3** profile over the
 TLS edge. It checks PKCE, exact callback, issuer/state validation, token audience
 and role/scope claims, discovery filtering, Cedar decisions, disabled Admin
 dispatch, refresh rotation and grant-expansion denial. The delegated guide has

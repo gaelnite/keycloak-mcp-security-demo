@@ -12,9 +12,9 @@ the resulting Admin request. [Delegated demo](MCP-DELEGATION.md) ·
 
 | Profile | Caller and workload authentication | Operations |
 | --- | --- | --- |
-| Delegated Docker, Keycloak 26.8.2 | User signs in with PKCE. The MCP workload uses a SPIRE-issued JWT-SVID for each exchange. | Selected user/client reads and one approved fixture-locale write through the private Admin gateway. |
-| Interactive Docker, 26.8.2 | Same user sign-in and role-scoped grants. | Discovery and Cedar decisions for the desktop user. Admin dispatch is disabled. |
-| Headless Docker, 26.8.2 | A registered workload obtains a JWT-SVID and authenticates to Keycloak. | Read-only extension inventory. |
+| Delegated Docker, Keycloak 26.8.3 | User signs in with PKCE. The MCP workload uses a SPIRE-issued JWT-SVID for each exchange. | Selected user/client reads and one approved fixture-locale write through the private Admin gateway. |
+| Interactive Docker, 26.8.3 | Same user sign-in and role-scoped grants. | Discovery and Cedar decisions for the desktop user. Admin dispatch is disabled. |
+| Headless Docker, 26.8.3 | A registered workload obtains a JWT-SVID and authenticates to Keycloak. | Read-only extension inventory. |
 
 ## Delegated Docker trust boundaries
 

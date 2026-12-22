@@ -10,7 +10,7 @@ These files implement the Docker profiles described in the [verification record]
   `compose.delegated.yaml` adds capability exchange clients, the private Admin bridge, and approval state.
 - `deploy/docker/bootstrap.py` creates per-install secrets, certificates, SPIRE configuration and realm
   import data in named volumes. It records the profile and origin used at first install.
-- `deploy/docker/Containerfile.keycloak` pins Keycloak 26.8.2 and builds with the SPIFFE provider enabled.
+- `deploy/docker/Containerfile.keycloak` pins Keycloak 26.8.3 and builds with the SPIFFE provider enabled.
   `deploy/docker/Containerfile` copies the pinned SPIRE tools into the MCP runtime image.
 
 ## Authorization and dispatch

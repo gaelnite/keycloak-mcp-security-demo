@@ -7,7 +7,7 @@ missing token scope or entitlement.
 
 ## Checked-in deployment profiles
 
-All three Docker profiles use Keycloak **26.8.2**, SPIRE **1.16.0** and the
+All three Docker profiles use Keycloak **26.8.3**, SPIRE **1.16.0** and the
 repository's MCP server. The Keycloak image explicitly enables the Preview
 SPIFFE provider.
 
