@@ -114,7 +114,7 @@ attestation probe are within this demo's trust boundary.
 ## Verification and protocol scope
 
 [`scripts/verify-delegation.py`](../scripts/verify-delegation.py) exercises the
-Keycloak **26.8.2** delegated profile with SPIRE **1.16.0**: PKCE logins,
+Keycloak **26.8.3** delegated profile with SPIRE **1.16.0**: PKCE logins,
 scope-filtered reads, projected responses, wrong SVID audience/subject,
 unselected and empty grants, cross-scope and cross-realm denials, public Admin
 denials, the Admin route check served by the sidecar rather than MCP, the

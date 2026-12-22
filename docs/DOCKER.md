@@ -1,8 +1,12 @@
 # Docker Compose and SPIRE deployment
 
-This is the current reference deployment. It uses Keycloak 26.8.2, PostgreSQL 17, SPIRE 1.16, a TLS edge,
+This is the current reference deployment. It uses Keycloak 26.8.3, PostgreSQL 17, SPIRE 1.16, a TLS edge,
 and the Cedar-backed MCP server. Use Docker Engine and Compose with service build-context support. CI runs
 on Linux; the documented desktop OAuth flow was also exercised on Docker Desktop for arm64.
+
+[Keycloak 26.8.3](https://www.keycloak.org/2026/12/keycloak-2683-released) fixes
+CVE-2026-127227 in identity brokering. To apply the fix, rebuild and recreate
+the Keycloak service with the same Compose project, port and profile files.
 
 ## Profiles
 

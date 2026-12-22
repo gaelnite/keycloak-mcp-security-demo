@@ -5,7 +5,7 @@ This guide covers the Docker authentication flows and links the archived Keycloa
 
 | Profile | Keycloak | Workload and client registration | Entry points |
 |---|---|---|---|
-| Docker demo (current) | 26.8.2; `spiffe` explicitly enabled in the image | SPIRE-issued JWT-SVIDs authenticate pre-registered capability clients. The interactive Codex client is also pre-registered. Dynamic CIMD retrieval is not enabled in the demo. | [`deploy/docker/Containerfile.keycloak`](../deploy/docker/Containerfile.keycloak), [`deploy/docker/bootstrap.py`](../deploy/docker/bootstrap.py), [headless](DOCKER.md), [interactive](MCP-INTERACTIVE.md), [delegated](MCP-DELEGATION.md) |
+| Docker demo (current) | 26.8.3; `spiffe` explicitly enabled in the image | SPIRE-issued JWT-SVIDs authenticate pre-registered capability clients. The interactive Codex client is also pre-registered. Dynamic CIMD retrieval is not enabled in the demo. | [`deploy/docker/Containerfile.keycloak`](../deploy/docker/Containerfile.keycloak), [`deploy/docker/bootstrap.py`](../deploy/docker/bootstrap.py), [headless](DOCKER.md), [interactive](MCP-INTERACTIVE.md), [delegated](MCP-DELEGATION.md) |
 
 ## Current Docker profile
 

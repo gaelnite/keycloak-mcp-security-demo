@@ -57,7 +57,7 @@ per capability, single-use approvals, and a private Admin gateway.
 ## Limits and roadmap
 
 The demo uses a single trusted Docker host, a synthetic realm, and Keycloak
-26.8.2 with its preview SPIFFE provider. The exercised MCP protocol revision
+26.8.3 with its preview SPIFFE provider. The exercised MCP protocol revision
 is `2025-11-25`. Deployment recovery, automatic trust rollover, central audit
 retention, and multi-host operation remain open.
 [Security model](docs/SECURITY.md) · [Operational roadmap](docs/SECURITY.md#operational-roadmap)

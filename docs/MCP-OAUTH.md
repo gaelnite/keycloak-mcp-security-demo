@@ -53,7 +53,7 @@ discovery or scope challenge. stdio reads `KC_MCP_ACCESS_TOKEN` or
 
 Transport tests and the Docker client's initialize request negotiate MCP
 protocol `2025-11-25`. Transport tests use local JWT, JWKS, Cedar and Admin
-fixtures. The interactive Docker OAuth gate uses Keycloak **26.8.2** and the
+fixtures. The interactive Docker OAuth gate uses Keycloak **26.8.3** and the
 same MCP protocol revision. The current linked MCP authorization specification
 is `2026-07-28`; this checkout does not claim the newer revision was negotiated
 by those gates.
